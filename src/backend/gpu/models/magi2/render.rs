@@ -1,6 +1,7 @@
 //! MAGI-2 T2V and I2V rendering: 16-step dual-shift Euler denoising without CFG over the
 //! transformer, TurboVAED video decoder, EAR-VAE 44.1 kHz audio decoder and Wan2.2 first-frame
 //! encoder.
+use super::SupplyBudget;
 use crate::backend::gpu::models::magi2::Model;
 use crate::backend::gpu::models::magi2::Tokens;
 use crate::backend::gpu::models::magi2::audio::{AudioDecoder, SAMPLE_RATE};
@@ -137,9 +138,9 @@ impl Pipeline {
         })
     }
 
-    /// Computes `(required_vram, required_host)` bytes using the same `forward_reservation_bytes`
-    /// and `reservation_batch(spec)` as `Model::expert_pool`.
-    pub(crate) fn fit_requirements(
+    /// Minimum before loading the adapters and request buffers.
+    fn fit_requirements(
+        budget: &SupplyBudget,
         spec: &crate::models::magi2::Magi2Spec,
         (height, width): (usize, usize),
         (seconds, fps): (f64, f64),
@@ -159,20 +160,24 @@ impl Pipeline {
             .checked_add(audio_rows)
             .and_then(|n| n.checked_add(text_rows))
             .ok_or_else(|| anyhow::anyhow!("MAGI-2 total token count overflow"))?;
-        let streamed_pair = super::streamed_pair_bytes(spec, &vec![true; spec.layers]);
-        let slot_bytes = 6usize
-            .checked_mul(spec.moe_mid() / spec.moe.heads)
-            .and_then(|n| n.checked_mul(spec.moe.expert_ffn))
-            .ok_or_else(|| anyhow::anyhow!("MAGI-2 expert slot byte overflow"))?;
-        let required_vram = super::forward_reservation_bytes(
-            spec,
-            c.time_channels,
-            modality_rows,
-            streamed_pair,
-            super::reservation_batch(spec),
-        )?
-        .checked_add(slot_bytes.saturating_mul(2))
-        .ok_or_else(|| anyhow::anyhow!("MAGI-2 VRAM budget overflow"))?;
+        let (device, host) = budget.minimum(spec, modality_rows, 1)?;
+        let wide = spec.streams * spec.hidden;
+        let adapters: usize = [
+            spec.video_in,
+            spec.audio_in,
+            spec.text_in,
+            1,
+            1,
+            1,
+            spec.video_in,
+            spec.audio_in,
+        ]
+        .into_iter()
+        .map(|channels| (wide * channels * size_of::<f32>()).next_multiple_of(2 << 20))
+        .sum();
+        let required_vram = device
+            .checked_add(adapters)
+            .ok_or_else(|| anyhow::anyhow!("MAGI-2 VRAM budget overflow"))?;
         let decoded_frames = 4usize
             .checked_mul(frames)
             .and_then(|n| n.checked_sub(3))
@@ -193,12 +198,13 @@ impl Pipeline {
             .checked_mul(44)
             .and_then(|n| n.checked_add(latent_bytes))
             .and_then(|n| n.checked_add(frame_bytes))
-            .and_then(|n| n.checked_add(slot_bytes.saturating_mul(2)))
+            .and_then(|n| n.checked_add(host))
+            .and_then(|n| n.checked_add(if budget.unified { adapters } else { 0 }))
             .ok_or_else(|| anyhow::anyhow!("MAGI-2 host memory budget overflow"))?;
         Ok((required_vram, required_host))
     }
 
-    pub(crate) fn verify_fit_budget(
+    fn verify_fit_budget(
         (width, height): (usize, usize),
         (seconds, fps): (f64, f64),
         (required_vram, required_host): (usize, usize),
@@ -217,24 +223,19 @@ impl Pipeline {
 
     /// Verifies device VRAM and host RAM can hold the requested size and duration before loading
     /// the text encoder.
-    pub fn check_fit(
+    fn check_fit(
+        base: &Path,
         spec: &crate::models::magi2::Magi2Spec,
         ordinal: usize,
         (height, width): (usize, usize),
         (seconds, fps): (f64, f64),
         text_rows: usize,
     ) -> Result<()> {
-        let required = Self::fit_requirements(spec, (height, width), (seconds, fps), text_rows)?;
-        let (free_vram, _) = crate::backend::gpu::Device::new(ordinal)?
-            .ctx
-            .mem_get_info()?;
-        let avail_host = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
-        Self::verify_fit_budget(
-            (width, height),
-            (seconds, fps),
-            required,
-            (free_vram, avail_host),
-        )
+        let device = crate::backend::gpu::Device::new(ordinal)?;
+        let (budget, available) = SupplyBudget::detect(&device, base)?;
+        let required =
+            Self::fit_requirements(&budget, spec, (height, width), (seconds, fps), text_rows)?;
+        Self::verify_fit_budget((width, height), (seconds, fps), required, available)
     }
 
     /// Samples video and audio latents with `steps` dual-shift Euler steps (no CFG), then decodes
@@ -346,6 +347,7 @@ impl Pipeline {
         let (ids, prompt_start) = crate::models::magi2::text_tokens(&text_encoder, prompt)?;
         let text_rows = ids.len().saturating_sub(prompt_start);
         Self::check_fit(
+            &root.join("base"),
             &spec,
             options.device,
             (height, width),

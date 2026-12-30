@@ -72,18 +72,29 @@ impl Layer {
         let mut state = s.clone_htod(&input)?;
         let table = s.clone_htod(rope)?;
         let mut work = Work::new(&s, rows, self.hidden, self.streams)?;
+        let mut pool = pool;
+        if let Some(p) = pool.as_mut() {
+            ensure!(
+                p.indices == [self.index] && Rc::ptr_eq(&p.rt, &self.rt),
+                "expert pool belongs to another layer"
+            );
+            p.start()?;
+        }
         self.step(
             &s,
             &mut state,
             &table,
             (ranges, sequences),
-            pool,
+            pool.as_deref_mut(),
             (
                 self.resident()
                     .context("a single-layer forward runs resident weights")?,
                 &mut work,
             ),
         )?;
+        if let Some(p) = pool {
+            p.finish()?;
+        }
         self.rt.finish_faults(&s, "MAGI-2 layer")?;
         let out = s.clone_dtoh(&state)?;
         Ok(self.rt.widen(&out))
@@ -116,7 +127,7 @@ impl Layer {
 
     /// mHC pre-attention mix, GQA attention with sinks within each `(first row, rows)` sequence,
     /// F32 sigmoid output gate, `linear_proj`, and the mHC in-place update of `state`.
-    fn attention_half(
+    pub(super) fn attention_half(
         &self,
         s: &Arc<CudaStream>,
         state: &mut CudaSlice<bf16>,
@@ -358,7 +369,7 @@ impl Layer {
         let assignments = groups * k;
         i32::try_from(assignments).context("MAGI-2 assignment count")?;
         let slots = heads * experts;
-        let budget = contribution_rows(rows, k, experts, pool.pass_slots());
+        let budget = contribution_rows(rows, k, experts, pool.width);
         let mut m = unsafe {
             MoeWork {
                 routed_acc: s.alloc(rows * EXPERT_WIDTH)?,
@@ -455,93 +466,86 @@ impl Layer {
                 .launch(across(groups)?)?;
         }
         let (token, row, order) = (&m.token, &m.row, &m.order);
-        let union: Vec<usize> = (0..slots).filter(|&q| offset[q + 1] > offset[q]).collect();
-        let files = self
-            .experts
-            .as_ref()
-            .context("MAGI-2 MoE layer without expert shards")?;
-        pool.begin_layer(self.index, &union);
-        let mut last_entries = Vec::new();
-        let passes = assignment_passes(&union, &offset, pool.pass_slots(), budget, experts)?;
-        let mut next = match passes.first() {
-            Some(&(a, b)) => Some(pool.prepare(files, self.index, &union[a..b])?),
-            None => None,
-        };
-        for (i, &(first, end)) in passes.iter().enumerate() {
-            let pass = &union[first..end];
-            let prepared = next.take().context("expert pass was not prepared")?;
-            let entries = pool.commit(s, prepared)?;
-            last_entries.clone_from(&entries);
-            let (mut tile_slot, mut tile_entry) = (vec![], vec![]);
-            let (mut tile_start, mut tile_count) = (vec![], vec![]);
-            for (&slot, &entry) in pass.iter().zip(&entries) {
-                let mut a = offset[slot];
-                while a < offset[slot + 1] {
-                    let n = (offset[slot + 1] - a).min(EXPERT_TILE);
-                    tile_slot.push(i32_of(slot)?);
-                    tile_entry.push(i32_of(entry)?);
-                    tile_start.push(i32_of(a)?);
-                    tile_count.push(i32_of(n)?);
-                    a += n;
+        for lo in (0..slots).step_by(pool.width) {
+            let (id, [gate, down]) = pool.acquire(s, self.index, lo)?;
+            let ranges =
+                crate::experts::span::contribution_ranges(&offset, lo..lo + pool.width, budget)?;
+            if ranges.is_empty() {
+                pool.release(s, id)?;
+            }
+            for (i, pass) in ranges.iter().enumerate() {
+                let (mut tile_slot, mut tile_entry) = (vec![], vec![]);
+                let (mut tile_start, mut tile_count) = (vec![], vec![]);
+                for slot in pass.clone() {
+                    let entry = slot - lo;
+                    let mut a = offset[slot];
+                    while a < offset[slot + 1] {
+                        let n = (offset[slot + 1] - a).min(EXPERT_TILE);
+                        tile_slot.push(i32_of(slot)?);
+                        tile_entry.push(i32_of(entry)?);
+                        tile_start.push(i32_of(a)?);
+                        tile_count.push(i32_of(n)?);
+                        a += n;
+                    }
+                }
+                let base = offset[pass.start];
+                let count = offset[pass.end] - base;
+                let tiles = u32::try_from(tile_slot.len())?;
+                let (tile_slot, tile_entry) = (upload(&tile_slot)?, upload(&tile_entry)?);
+                let (tile_start, tile_count) = (upload(&tile_start)?, upload(&tile_count)?);
+                let head = lo / experts;
+                if base == offset[head * experts] {
+                    s.memset_zeros(&mut m.routed_acc)?;
+                }
+                let final_out = if offset[pass.end] == offset[(head + 1) * experts] {
+                    ptr_mut(input, s)
+                } else {
+                    0u64
+                };
+                unsafe {
+                    s.launch_builder(&self.rt.kernels.experts)
+                        .arg(&ptr(input, s))
+                        .arg(&gate)
+                        .arg(&down)
+                        .arg(&ptr(&tile_slot, s))
+                        .arg(&ptr(&tile_entry, s))
+                        .arg(&ptr(&tile_start, s))
+                        .arg(&ptr(&tile_count, s))
+                        .arg(&ptr(token, s))
+                        .arg(&ptr(&m.probs, s))
+                        .arg(&ptr(row, s))
+                        .arg(&ptr_mut(&mut m.contrib, s))
+                        .arg(&i64::try_from(base)?)
+                        .arg(&i32_of(heads)?)
+                        .arg(&i32_of(experts)?)
+                        .arg(&i32_of(EXPERT_WIDTH)?)
+                        .arg(&i32_of(self.moe.expert_ffn)?)
+                        .launch(LaunchConfig {
+                            grid_dim: (tiles, 1, 1),
+                            block_dim: (256, 1, 1),
+                            shared_mem_bytes: u32::try_from(expert_shared_bytes())?,
+                        })?;
+                    if i + 1 == ranges.len() {
+                        pool.release(s, id)?;
+                    }
+                    s.launch_builder(&self.rt.kernels.combine_range)
+                        .arg(&ptr(&m.contrib, s))
+                        .arg(&ptr(order, s))
+                        .arg(&ptr(&m.place, s))
+                        .arg(&ptr_mut(&mut m.routed_acc, s))
+                        .arg(&final_out)
+                        .arg(&i64::try_from(rows)?)
+                        .arg(&i32_of(heads)?)
+                        .arg(&i32_of(head)?)
+                        .arg(&i32_of(k)?)
+                        .arg(&i32_of(EXPERT_WIDTH)?)
+                        .arg(&i64::try_from(base)?)
+                        .arg(&i64::try_from(count)?)
+                        .launch(grid(rows * EXPERT_WIDTH)?)?;
                 }
             }
-            let base = offset[pass[0]];
-            let count = offset[pass[pass.len() - 1] + 1] - base;
-            let tiles = u32::try_from(tile_slot.len())?;
-            let (tile_slot, tile_entry) = (upload(&tile_slot)?, upload(&tile_entry)?);
-            let (tile_start, tile_count) = (upload(&tile_start)?, upload(&tile_count)?);
-            let head = pass[0] / experts;
-            if first == 0 || union[first - 1] / experts != head {
-                s.memset_zeros(&mut m.routed_acc)?;
-            }
-            let final_out = if end == union.len() || union[end] / experts != head {
-                ptr_mut(input, s)
-            } else {
-                0u64
-            };
-            unsafe {
-                s.launch_builder(&self.rt.kernels.experts)
-                    .arg(&ptr(input, s))
-                    .arg(&ptr(&pool.entries[0], s))
-                    .arg(&ptr(&pool.entries[1], s))
-                    .arg(&ptr(&tile_slot, s))
-                    .arg(&ptr(&tile_entry, s))
-                    .arg(&ptr(&tile_start, s))
-                    .arg(&ptr(&tile_count, s))
-                    .arg(&ptr(token, s))
-                    .arg(&ptr(&m.probs, s))
-                    .arg(&ptr(row, s))
-                    .arg(&ptr_mut(&mut m.contrib, s))
-                    .arg(&i64::try_from(base)?)
-                    .arg(&i32_of(heads)?)
-                    .arg(&i32_of(experts)?)
-                    .arg(&i32_of(EXPERT_WIDTH)?)
-                    .arg(&i32_of(self.moe.expert_ffn)?)
-                    .launch(LaunchConfig {
-                        grid_dim: (tiles, 1, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: u32::try_from(expert_shared_bytes())?,
-                    })?;
-                s.launch_builder(&self.rt.kernels.combine_range)
-                    .arg(&ptr(&m.contrib, s))
-                    .arg(&ptr(order, s))
-                    .arg(&ptr(&m.place, s))
-                    .arg(&ptr_mut(&mut m.routed_acc, s))
-                    .arg(&final_out)
-                    .arg(&i64::try_from(rows)?)
-                    .arg(&i32_of(heads)?)
-                    .arg(&i32_of(head)?)
-                    .arg(&i32_of(k)?)
-                    .arg(&i32_of(EXPERT_WIDTH)?)
-                    .arg(&i64::try_from(base)?)
-                    .arg(&i64::try_from(count)?)
-                    .launch(grid(rows * EXPERT_WIDTH)?)?;
-            }
-            if let Some(&(a, b)) = passes.get(i + 1) {
-                next = Some(pool.prepare(files, self.index, &union[a..b])?);
-            }
+            pool.advance(id)?;
         }
-        pool.prefetch(s, self.index, &last_entries)?;
         Ok(())
     }
 

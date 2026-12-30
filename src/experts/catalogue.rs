@@ -552,6 +552,69 @@ fn native_entry<'a>(
 }
 
 impl ExpertCatalogue {
+    /// Each item spans adjacent slots of both fused BF16 planes.
+    #[cfg(any(test, feature = "cuda"))]
+    pub(crate) fn fused_batches(
+        geometry: ExpertGeometry,
+        width: u32,
+        planes: &[[&crate::format::checkpoint::TensorEntry; 2]],
+    ) -> Result<Self> {
+        ensure!(
+            width > 0
+                && geometry.experts.is_multiple_of(width)
+                && geometry.layers as usize == planes.len(),
+            "invalid fused batch width {width} or layer count"
+        );
+        let layout = ExpertLayout::new(ExpertFormat::Bf16, &geometry)?;
+        let gate = layout.down_offset();
+        let stride = layout.slot_bytes();
+        let (n, h, i) = (
+            geometry.experts as usize,
+            geometry.hidden as usize,
+            geometry.intermediate as usize,
+        );
+        let geometry = ExpertGeometry {
+            experts: geometry.experts / width,
+            ..geometry
+        };
+        let multiply = |v: u64| {
+            v.checked_mul(u64::from(width))
+                .context("fused batch overflow")
+        };
+        let layout = ExpertLayout::Bf16Fused {
+            slot_bytes: multiply(stride)?,
+            gate_up_bytes: multiply(gate)?,
+        };
+        let mut shards = HashMap::new();
+        let mut ranges = Vec::new();
+        for &[a, b] in planes {
+            let up = slice_ranges(
+                a,
+                geometry.experts,
+                &[n, 2 * i, h],
+                multiply(gate)?,
+                &mut shards,
+            )?;
+            let down = slice_ranges(
+                b,
+                geometry.experts,
+                &[n, h, i],
+                multiply(stride - gate)?,
+                &mut shards,
+            )?;
+            ranges.extend(
+                up.into_iter()
+                    .zip(down)
+                    .map(|(gate_up, down)| ExpertRange::Bf16 { gate_up, down }),
+            );
+        }
+        Ok(Self {
+            geometry,
+            layout,
+            ranges,
+        })
+    }
+
     pub fn from_manifest(
         manifest: &TensorManifest,
         geometry: ExpertGeometry,

@@ -254,104 +254,14 @@ fn magi2_attention_sink_matches_the_definition() -> Result<()> {
 }
 
 #[test]
-fn expert_entries_keep_held_slots_and_evict_in_cursor_order() -> Result<()> {
-    let mut entries = Entries::new(4, 0)?;
-    let (first, misses) = entries.assign(2, &[1, 5, 9])?;
-    ensure!(first == [0, 1, 2] && misses == [(1, 0), (5, 1), (9, 2)]);
-    let (second, misses) = entries.assign(2, &[5, 9, 11, 12])?;
-    ensure!(
-        second == [1, 2, 3, 0] && misses == [(11, 3), (12, 0)],
-        "held slots moved or a pass entry was reused: {second:?} {misses:?}"
-    );
-    let (third, misses) = entries.assign(3, &[5])?;
-    ensure!(
-        third == [1] && misses == [(5, 1)],
-        "layer 3 slot 5 {third:?}"
-    );
-    let (fourth, misses) = entries.assign(2, &[1, 5])?;
-    ensure!(
-        fourth == [2, 3] && misses == [(1, 2), (5, 3)],
-        "evicted holdings answered: {fourth:?} {misses:?}"
-    );
-    ensure!(entries.assign(2, &[1, 2, 3, 4, 6]).is_err());
-    ensure!(entries.assign(2, &[6, 2]).is_err());
-    entries.clear();
-    let (_, misses) = entries.assign(2, &[1])?;
-    ensure!(misses.len() == 1, "a cleared pool answered a holding");
-    Ok(())
-}
-
-#[test]
-fn union_overlap_and_kept_entries() -> Result<()> {
-    ensure!(overlap(&[1, 3, 5, 9], &[0, 3, 4, 5, 10]) == 2);
-    ensure!(overlap(&[], &[1, 2]) == 0 && overlap(&[2, 4], &[2, 4]) == 2);
-    let mut entries = Entries::new(4, 0)?;
-    entries.assign(2, &[1, 2, 3, 4])?;
-    let (got, misses) = entries.assign_avoiding(3, &[7], &[0, 1])?;
-    ensure!(
-        got == [2] && misses == [(7, 2)],
-        "kept entries reassigned: {got:?} {misses:?}"
-    );
-    ensure!(
-        entries.held.contains_key(&(2, 1)) && entries.held.contains_key(&(2, 2)),
-        "layer 2 holdings evicted from kept entries"
-    );
-    ensure!(entries.assign_avoiding(3, &[9, 10, 11], &[0, 1]).is_err());
-    Ok(())
-}
-
-#[test]
-fn fixed_homes_hit_a_cyclic_stream_larger_than_the_pool() -> Result<()> {
-    let step = |entries: &mut Entries| -> Result<usize> {
-        let mut misses = 0;
-        for pass in (0..16).collect::<Vec<usize>>().chunks(entries.rotating()) {
-            misses += entries.assign(2, pass)?.1.len();
-        }
-        Ok(misses)
-    };
-    let mut fixed = Entries::new(8, 4)?;
-    assert_eq!((step(&mut fixed)?, step(&mut fixed)?), (16, 12));
-    // Planted mutant: no fixed homes, the round-robin pool, which misses every slot again.
-    let mut cyclic = Entries::new(8, 0)?;
-    assert_eq!((step(&mut cyclic)?, step(&mut cyclic)?), (16, 16));
-    assert!(Entries::new(4, 4).is_err());
-    Ok(())
-}
-
-#[test]
-fn coalesced_copies_cover_runs_of_consecutive_slots() {
-    let pairs = [(4, 10), (5, 11), (6, 12), (9, 13), (10, 14), (0, 3)];
-    assert_eq!(contiguous_runs(&pairs), [(4, 10, 3), (9, 13, 2), (0, 3, 1)]);
-    // Two expert planes per run: 6 copies instead of 12 per-slot copies.
-    assert_eq!(2 * contiguous_runs(&pairs).len(), 6);
-    assert_eq!(plane_at(&[10, 20], 8, 1, 3), 8 * 10 + 3 * 20);
-}
-
-#[test]
-fn assignment_passes_bound_slots_and_assignments() -> Result<()> {
-    // Counts 3, 2, 4, 1, 0, 2 for slots 0..6; slot 4 is not routed.
-    let offset = [0, 3, 5, 9, 10, 10, 12];
-    let union = [0, 1, 2, 3, 5];
-    let passes = assignment_passes(&union, &offset, 3, 5, 6)?;
-    assert_eq!(passes, [(0, 2), (2, 4), (4, 5)]);
-    for &(a, b) in &passes {
-        assert!(offset[union[b - 1] + 1] - offset[union[a]] <= 5);
-    }
-    let single = assignment_passes(&union, &offset, 1, 5, 6)?;
-    assert_eq!(single, [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5)]);
-    // A slot of 4 assignments cannot fit a budget of 3.
-    assert!(assignment_passes(&union, &offset, 3, 3, 6).is_err());
-    // The last occupied slot of head zero precedes an empty tail. Head one is skewed.
-    let union = [0, 1, 4, 5, 6];
-    let offset = [0, 1, 2, 2, 2, 35, 67, 68, 68];
-    let j = contribution_rows(33, 2, 4, 2);
-    assert_eq!(j, 64);
-    assert_eq!(
-        assignment_passes(&union, &offset, 4, j, 4)?,
-        [(0, 2), (2, 3), (3, 5)]
-    );
+fn ordered_batches_bound_contribution_rows() -> Result<()> {
+    use crate::experts::span::contribution_ranges;
+    let offset = [0, 0, 3, 7, 7, 10, 10, 10, 10];
+    assert_eq!(contribution_ranges(&offset, 0..4, 4)?, [0..2, 2..4]);
+    assert!(contribution_ranges(&offset, 0..4, 3).is_err());
+    assert!(contribution_ranges(&offset, 5..8, 4)?.is_empty());
+    assert!(contribution_ranges(&offset, 5..9, 4).is_err());
     assert_eq!(contribution_rows(57_818, 8, 256, 64), 115_648);
-
     Ok(())
 }
 
@@ -401,6 +311,22 @@ fn forward_bytes_and_streamed_reservation_match_official_spec() -> Result<()> {
     }
     let stream = streamed_pair_bytes(&spec, &[true; 40]);
     assert_eq!(stream, dense);
+    let rows = [57_344, 218, 256];
+    for unified in [false, true] {
+        let budget = SupplyBudget {
+            device_reserve: 0,
+            host_reserve: 0,
+            alignment: 4096,
+            unified,
+        };
+        let min = budget.minimum(&spec, rows, 1)?;
+        assert_eq!(budget.select(&spec, rows, min)?.0, 1);
+        assert!(budget.select(&spec, rows, (min.0 - 1, min.1)).is_err());
+        assert!(budget.select(&spec, rows, (min.0, min.1 - 1)).is_err());
+        let full = budget.minimum(&spec, rows, 64)?;
+        assert_eq!(budget.select(&spec, rows, full)?.0, 64);
+        assert_eq!(budget.select(&spec, rows, (full.0 - 1, full.1))?.0, 32);
+    }
     for (counts, work, peak) in [
         ([57_344, 218, 256], 2_529_165_312, 8_562_671_616),
         ([30_464, 224, 256], 1_600_126_976, 5_672_796_160),
@@ -1012,9 +938,12 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
     let model_dir = staged.path();
     let spec = Magi2Spec::read(model_dir)?;
     let runtime = crate::test_support::TempDir::new("magi2-mini")?;
-    let mut model = Model::open(model_dir, 0, runtime.path())?;
+    let model = Model::open(model_dir, 0, runtime.path())?;
+    let layers = (0..spec.layers)
+        .map(|i| model.load(i, Placement::Device))
+        .collect::<Result<Vec<_>>>()?;
     ensure!(
-        !model.layers[0].runtime_half(),
+        !layers[0].runtime_half(),
         "FP16-storage limits must be frozen separately before an sm75 run"
     );
     let bands = crate::models::magi2::freq_bands(spec.rope_bands());
@@ -1095,8 +1024,7 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
             .into_iter()
             .map(bf16::from_f32)
             .collect();
-        for li in 0..spec.layers {
-            let layer = &model.layers[li];
+        for (li, layer) in layers.iter().enumerate() {
             let is_moe = spec.moe.layers.contains(&li);
             let mut pool = if is_moe {
                 Some(ExpertPool::fit(layer, rows)?)
@@ -1118,6 +1046,9 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
 
         // 3. Full E2E Model::forward + split ExpertPool & host cache bit-identity
         let mut pool = model.expert_pool([v_rows, a_rows, t_rows])?;
+        pool.admitted[0] += 1;
+        assert!(model.forward(&tokens, &mut pool).is_err());
+        pool.admitted[0] -= 1;
         let vel = model.forward(&tokens, &mut pool)?;
         let (v_rel, v_max) = f32_distance(&vel[0].video, &vel_v_ref);
         let (a_rel, a_max) = f32_distance(&vel[0].audio, &vel_a_ref);
@@ -1128,23 +1059,17 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
             if e2e_ok { "PASS" } else { "FAIL" }
         );
 
-        let homes: Vec<_> = model
-            .layers
-            .iter_mut()
-            .map(|l| std::mem::replace(&mut l.home, Home::Mapped))
-            .collect();
-        let counts = [v_rows, a_rows, t_rows];
-        let keep = model.reservation_bytes(counts)?;
-        let moe_layer = &model.layers[spec.moe.layers[0]];
-        let slot: usize = moe_layer
-            .experts
-            .as_ref()
-            .unwrap()
-            .bytes
-            .iter()
-            .map(|&x| x as usize)
-            .sum();
-        assert!(ExpertPool::beside(moe_layer, keep + slot - 1, keep).is_err());
+        let stream = streamed_pair_bytes(&spec, &vec![true; spec.layers]);
+        let keep = forward_reservation_bytes(
+            &spec,
+            model.time_channels,
+            [v_rows, a_rows, t_rows],
+            stream,
+            pool.width,
+        )?;
+        for layer in Rc::get_mut(&mut pool.layers).unwrap() {
+            layer.home = Home::Mapped;
+        }
         let device = &model.rt.device;
         device.stream.synchronize()?;
         device.upload.synchronize()?;
@@ -1163,34 +1088,41 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
         assert!(bits(&vel[0].video) == bits(&streamed[0].video));
         assert!(bits(&vel[0].audio) == bits(&streamed[0].audio));
         println!("MAGI2_STREAMED shape={tag} peak={peak} reservation={keep} bit_eq=true");
-        for (layer, home) in model.layers.iter_mut().zip(homes) {
-            layer.home = home;
+        let slots = spec.moe.layers.len() * spec.moe.heads * spec.moe.experts;
+        for (device, host) in [(0, slots / 2), (0, 0), (2, 2)] {
+            let mut split = ExpertPool::build(
+                &layers,
+                SupplyPlan {
+                    width: 2,
+                    device,
+                    host,
+                    depth: 2,
+                    ring: 4,
+                },
+            )?;
+            split.admitted = pool.admitted;
+            split.layers = Rc::new(
+                (0..spec.layers)
+                    .map(|i| model.load(i, Placement::Pinned))
+                    .collect::<Result<Vec<_>>>()?,
+            );
+            for step in 0..2 {
+                let before = split.loaded();
+                let out = model.forward(&tokens, &mut split)?;
+                assert_eq!(
+                    split.loaded() - before,
+                    (slots - 2 * (device + host)) as u64
+                );
+                assert!(bits(&vel[0].video) == bits(&out[0].video));
+                assert!(bits(&vel[0].audio) == bits(&out[0].audio));
+                println!(
+                    "MAGI2_BATCH shape={tag} device={device} host={host} step={step} disk={} bit_eq=true",
+                    split.loaded() - before
+                );
+            }
+            split.start()?;
+            assert!(split.start().is_err());
         }
-
-        // Multi-pass split pool (capacity 4 < 16 slots/layer) + host cache holding all MoE layers
-        let moe0 = spec.moe.layers[0];
-        let host_slots = spec.moe.layers.len() * spec.moe.heads * spec.moe.experts;
-        let mut split_pool = ExpertPool::new(&model.layers[moe0], 4, host_slots)?;
-        let vel_split1 = model.forward(&tokens, &mut split_pool)?;
-        let after1 = split_pool.counters()[&moe0];
-        let vel_split2 = model.forward(&tokens, &mut split_pool)?;
-        let after2 = split_pool.counters()[&moe0];
-        let split_bit_eq = bits(&vel[0].video) == bits(&vel_split1[0].video)
-            && bits(&vel[0].audio) == bits(&vel_split1[0].audio)
-            && bits(&vel_split1[0].video) == bits(&vel_split2[0].video)
-            && bits(&vel_split1[0].audio) == bits(&vel_split2[0].audio);
-        let second_disk = after2.disk_reads - after1.disk_reads;
-        let cache_ok = split_bit_eq
-            && after1.union >= 12
-            && after1.disk_reads == after1.union
-            && second_disk == 0;
-        pass &= cache_ok;
-        println!(
-            "MAGI2_MINI_POOL shape={tag} union={} first_disk={} second_disk={second_disk} bit_eq={split_bit_eq} {}",
-            after1.union,
-            after1.disk_reads,
-            if cache_ok { "PASS" } else { "FAIL" }
-        );
     }
 
     // 4. Discriminating negative controls on small51 (all 6 required controls + linear_g_bf16)
@@ -1227,7 +1159,7 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
         wrong_rope
             .extend_from_slice(&row[wrong_stride / 2..wrong_stride / 2 + spec.rotary_dim() / 2]);
     }
-    let out_c1 = model.layers[0].forward(&pre_hidden, &wrong_rope, (&ranges, &sequences), None)?;
+    let out_c1 = layers[0].forward(&pre_hidden, &wrong_rope, (&ranges, &sequences), None)?;
     let (c1_rel, _) = f32_distance(&out_c1, &layer0_ref);
     println!(
         "MAGI2_MINI_CONTROL name=rope_16_bands rel_l2={c1_rel:.4e} limit={MINI_LAYER_REL_L2:.4e}"
@@ -1239,7 +1171,7 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
 
     let checkpoint = MappedCheckpoint::open(&ckpt_dir)?;
     let manifest = checkpoint.magi2_manifest(&spec)?;
-    let rt = model.layers[0].rt.clone();
+    let rt = layers[0].rt.clone();
     let s = rt.device.stream.clone();
 
     // Control 2: rmsnorm_plus1 (add +1.0 to layer 0 attention_norm)
@@ -1310,7 +1242,7 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
 
     // Control 4a: sinkhorn_global_exp (verify layer 0 mhc_attn bias ±55 spread diverges under global-max exp)
     {
-        let Home::Device(w) = &model.layers[0].home else {
+        let Home::Device(w) = &layers[0].home else {
             anyhow::bail!("expected resident");
         };
         let bias = s.clone_dtoh(&w.sites[0].bias)?;
@@ -1376,19 +1308,17 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
 
     // Control 5: w_gate_up_swap (swap gate and up halves of every MoE expert slot in layer 1)
     {
-        let l1 = &model.layers[1];
+        let l1 = &layers[1];
         let mut pool = ExpertPool::fit(l1, rows)?;
-        // Warm all routed slots into pool.entries[0]
-        let _ = l1.forward(&layer1_in, &rope, (&ranges, &sequences), Some(&mut pool))?;
-        let mut raw = s.clone_dtoh(&pool.entries[0])?;
-        let slot_bytes = pool.bytes[0];
-        let half_bytes = slot_bytes / 2;
-        for slot in 0..pool.capacity() {
-            let base = slot * slot_bytes;
-            let (first, second) = raw[base..base + slot_bytes].split_at_mut(half_bytes);
-            first.swap_with_slice(second);
+        let stride = pool.gate_bytes / pool.width;
+        for entry in &mut pool.entries {
+            let mut raw = s.clone_dtoh(entry)?;
+            for item in raw[..pool.gate_bytes].chunks_exact_mut(stride) {
+                let (first, second) = item.split_at_mut(stride / 2);
+                first.swap_with_slice(second);
+            }
+            *entry = s.clone_htod(&raw)?;
         }
-        pool.entries[0] = s.clone_htod(&raw)?;
         let before = pool.loaded();
         let out = l1.forward(&layer1_in, &rope, (&ranges, &sequences), Some(&mut pool))?;
         ensure!(

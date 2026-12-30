@@ -280,24 +280,13 @@ impl Layer {
 }
 
 impl Model {
-    /// Loads every layer and both adapters of checkpoint `dir` (`dir/config.json`) onto `ordinal`.
+    /// Maps the checkpoint and uploads both adapters.
     pub fn open(dir: &Path, ordinal: usize, runtime: &Path) -> Result<Self> {
         let spec = Magi2Spec::read(dir)?;
         let time_channels = crate::models::magi2::SamplerConfig::OFFICIAL.time_channels;
         let checkpoint = MappedCheckpoint::open(dir)?;
         let manifest = checkpoint.magi2_manifest(&spec)?;
         let rt = Runtime::new(ordinal, runtime)?;
-        let placement = weight_placement(&rt, (&spec, &manifest), time_channels)?;
-        let layers = (0..spec.layers)
-            .map(|i| {
-                Layer::load(
-                    rt.clone(),
-                    (&spec, &checkpoint, &manifest),
-                    dir,
-                    (i, placement),
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
         let s = &rt.device.stream;
         let values = |name: &str| -> Result<Vec<f32>> { Ok(f32s(checkpoint.tensor(name)?.data())) };
         let upload = |name: &str| -> Result<CudaSlice<f32>> { Ok(s.clone_htod(&values(name)?)?) };
@@ -321,7 +310,8 @@ impl Model {
         );
         Ok(Self {
             rt,
-            layers,
+            dir: dir.to_owned(),
+            manifest,
             checkpoint,
             spec,
             time_channels,
@@ -329,31 +319,6 @@ impl Model {
             head,
             bands,
         })
-    }
-
-    pub(super) fn reservation_bytes(&self, rows: [usize; 3]) -> Result<usize> {
-        let streamed: Vec<bool> = self.layers.iter().map(|l| l.resident().is_none()).collect();
-        let pair = streamed_pair_bytes(&self.spec, &streamed);
-        forward_reservation_bytes(
-            &self.spec,
-            self.time_channels,
-            rows,
-            pair,
-            reservation_batch(&self.spec),
-        )
-    }
-
-    /// Expert pool sized beside a forward of `[video_rows, audio_rows, text_rows]` tokens.
-    pub fn expert_pool(&self, rows: [usize; 3]) -> Result<ExpertPool> {
-        let moe = self
-            .layers
-            .iter()
-            .find(|l| l.experts.is_some())
-            .context("MAGI-2 model has no MoE layer")?;
-        let (free, _) = self.rt.device.ctx.mem_get_info()?;
-        let keep = self.reservation_bytes(rows)?;
-        ExpertPool::beside(moe, free, keep)
-            .with_context(|| format!("MAGI-2 forward of {rows:?} rows"))
     }
 
     pub(super) fn pre_adapter(
@@ -485,6 +450,7 @@ impl Model {
         let ins = [spec.video_in, spec.audio_in, spec.text_in];
         let (mut ranges, mut owners, mut bounds) = (Vec::new(), Vec::new(), Vec::new());
         let (mut rope, mut time, mut start) = (Vec::new(), Vec::new(), 0usize);
+        let mut counts = [0; 3];
         for (index, tokens) in sequences.iter().enumerate() {
             let features = [tokens.video, tokens.audio, tokens.text];
             let mut at = start;
@@ -497,6 +463,7 @@ impl Model {
                     ins[m]
                 );
                 let n = values.len() / ins[m];
+                counts[m] += n;
                 if n > 0 {
                     ranges.push((at, n, m));
                     owners.push((index, kind));
@@ -518,6 +485,17 @@ impl Model {
             time.extend_from_slice(tokens.time);
             start = at;
         }
+        let layers = pool.layers.clone();
+        ensure!(
+            layers.len() == spec.layers && Rc::ptr_eq(&pool.rt, &self.rt),
+            "expert pool belongs to another model"
+        );
+        ensure!(
+            pool.admitted == counts,
+            "MAGI-2 rows {counts:?} differ from plan {:?}",
+            pool.admitted
+        );
+        pool.start()?;
         let rows = start;
         let s = self.rt.device.stream.clone();
         self.rt.prepare_faults(&s)?;
@@ -526,24 +504,38 @@ impl Model {
         upload.wait(&s.record_event(None)?)?;
         let table = s.clone_htod(&rope)?;
         let mut work = Work::new(&s, rows, spec.hidden, spec.streams)?;
-        let read_ahead = |layer: &Layer| -> Result<Option<(Weights, CudaEvent)>> {
+        let trace = crate::backend::diagnostics_enabled();
+        let mark = || s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT));
+        let mut dense_wait = Vec::new();
+        let read_ahead = |layer: &Layer| -> Result<_> {
+            let begin = (trace && layer.experts.is_none() && layer.resident().is_none())
+                .then(mark)
+                .transpose()?;
             match layer.streamed((&self.spec, &self.checkpoint), &upload)? {
-                Some(w) => Ok(Some((w, upload.record_event(None)?))),
+                Some(w) => Ok(Some((w, upload.record_event(None)?, begin))),
                 None => Ok(None),
             }
         };
-        let mut ahead = match self.layers.first() {
+        let mut ahead = match layers.first() {
             Some(layer) => read_ahead(layer)?,
             None => None,
         };
-        for (i, layer) in self.layers.iter().enumerate() {
+        for (i, layer) in layers.iter().enumerate() {
             let is_moe = layer.experts.is_some();
             let current = match ahead.take() {
-                Some((w, ready)) => {
+                Some((w, ready, begin)) => {
                     s.wait(&ready)?;
+                    if let Some(start) = begin {
+                        dense_wait.push((i, Some((start, mark()?))));
+                    }
                     Some(w)
                 }
-                None => None,
+                None => {
+                    if trace && !is_moe {
+                        dense_wait.push((i, None));
+                    }
+                    None
+                }
             };
             let w = layer
                 .resident()
@@ -557,7 +549,7 @@ impl Model {
                 if is_moe { Some(&mut *pool) } else { None },
                 (w, &mut work),
             )?;
-            let following = self.layers.get(i + 1);
+            let following = layers.get(i + 1);
             let overlap = is_moe && following.is_some_and(|l| l.experts.is_some());
             if let Some(layer) = following.filter(|_| overlap) {
                 ahead = read_ahead(layer)?;
@@ -570,10 +562,21 @@ impl Model {
                 ahead = read_ahead(layer)?;
             }
         }
+        pool.finish()?;
         drop((work, table));
         s.wait(&upload.record_event(None)?)?;
         let out = self.post_adapter(&s, &state, &ranges, &owners, sequences.len(), rows)?;
         self.rt.finish_faults(&s, "MAGI-2 model")?;
+        for (layer, interval) in dense_wait {
+            let ms = match interval {
+                Some((begin, end)) => begin.elapsed_ms(&end)?,
+                None => 0.0,
+            };
+            eprintln!(
+                "{}",
+                serde_json::json!({"dense_layer":layer,"weight_wait_ms":ms})
+            );
+        }
         Ok(out)
     }
 }

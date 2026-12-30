@@ -34,6 +34,64 @@ fn staged(gate_shard: &str, down_shard: &str) -> Result<(TempDir, ExpertCatalogu
 }
 
 #[test]
+fn fused_batches_release_only_after_dma_and_drain_short_reads() -> Result<()> {
+    let dir = temp_dir("scan")?;
+    let path = dir.path().join("fused");
+    let g = ExpertGeometry {
+        hidden: 64,
+        intermediate: 64,
+        top_k: 1,
+        ..geometry()
+    };
+    let manifest = bf16_manifest(g, "fused", "fused", 138);
+    let planes: Vec<_> = (0..g.layers)
+        .map(|i| {
+            ["gate_up", "down"].map(|p| {
+                &manifest.entries[&format!("model.language_model.layers.{i}.mlp.experts.{p}_proj")]
+            })
+        })
+        .collect();
+    let file = pattern(138 + 2 * 4 * 24576, 13);
+    std::fs::write(&path, &file)?;
+    let catalogue = ExpertCatalogue::fused_batches(g, 2, &planes)?;
+    assert!(ExpertCatalogue::fused_batches(g, 3, &planes).is_err());
+    let reader = DiskReader::open_native(&catalogue, dir.path(), 3, 2, Some((8192, false)))?;
+    let issue = |id: usize| reader.enqueue(&catalogue, (id / 2) as u32, (id % 2) as u32, id);
+    let slots = [issue(0)?, issue(1)?, issue(2)?];
+    assert!(reader.values(slots[0]).is_err());
+    for id in [2, 0, 1] {
+        let slot = slots[id];
+        reader.await_read(slot)?;
+        let base = 138 + id / 2 * 98304;
+        let gate = base + id % 2 * 32768;
+        let down = base + 65536 + id % 2 * 16384;
+        let expected = [&file[gate..gate + 32768], &file[down..down + 16384]].concat();
+        let lease = reader.values(slot)?;
+        let bytes: Vec<_> = lease
+            .iter()
+            .flat_map(|x| x.to_bits().to_le_bytes())
+            .collect();
+        assert_eq!(bytes, expected);
+        lease.copied((id + 1) as u64)?;
+    }
+    assert!(issue(3).is_err());
+    assert!(reader.reclaim(slots[1], 1).is_err());
+    for (i, &slot) in slots.iter().enumerate() {
+        reader.reclaim(slot, (i + 1) as u64)?;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)?
+        .set_len(1000)?;
+    let first = issue(3)?;
+    issue(1)?;
+    issue(2)?;
+    assert!(reader.await_read(first).is_err());
+    drop(reader);
+    Ok(())
+}
+
+#[test]
 fn reads_native_ranges_at_the_catalogue_offsets() -> Result<()> {
     assert!(AlignedSlot::new(0, RING_ALIGN).is_err());
     let (dir, catalogue) = staged("shard-0.safetensors", "shard-0.safetensors")?;

@@ -105,13 +105,24 @@ fn check_fit_budget_pins_exact_and_minus_one_byte_boundaries() -> Result<()> {
         }
     }))?;
     let c = &SamplerConfig::OFFICIAL;
+    let budget = SupplyBudget {
+        device_reserve: crate::generate::prefill::device_reserve(24 << 30),
+        host_reserve: crate::generate::prefill::host_reserve(44 << 30),
+        alignment: 4096,
+        unified: false,
+    };
     let streamed = super::super::streamed_pair_bytes(&spec, &vec![true; spec.layers]);
     let slot = 6 * (spec.moe_mid() / spec.moe.heads) * spec.moe.expert_ffn;
     for (height, width) in [(512, 896), (720, 1280)] {
         for seconds in [5.0, 10.0] {
             for fps in [25.0, 12.5] {
-                let (vram, host) =
-                    Pipeline::fit_requirements(&spec, (height, width), (seconds, fps), 256)?;
+                let (vram, host) = Pipeline::fit_requirements(
+                    &budget,
+                    &spec,
+                    (height, width),
+                    (seconds, fps),
+                    256,
+                )?;
                 let (frames, audio_rows) = c.latent_lengths(seconds, fps)?;
                 let rows = [
                     frames * (height / c.vae_stride[1]) * (width / c.vae_stride[2]),
@@ -123,9 +134,18 @@ fn check_fit_budget_pins_exact_and_minus_one_byte_boundaries() -> Result<()> {
                     c.time_channels,
                     rows,
                     streamed,
-                    super::super::reservation_batch(&spec),
-                )? + 2 * slot;
+                    1,
+                )? + 2 * slot
+                    + 534_773_760
+                    + budget.device_reserve;
                 assert_eq!(vram, expected_vram);
+                let ring = slot + 2 * budget.alignment;
+                let min_host = 3 * (ring + crate::generate::prefill::pinned_host_overhead(ring))
+                    + budget.host_reserve;
+                let available = (vram - 534_773_760, min_host);
+                assert_eq!(budget.minimum(&spec, rows, 1)?, available);
+                assert_eq!(budget.select(&spec, rows, available)?.0, 1);
+                assert!(host > min_host);
                 println!(
                     "MAGI2_CHECK_FIT size={width}x{height} seconds={seconds} fps={fps} text_rows=256 vram={vram} host={host}"
                 );

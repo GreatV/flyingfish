@@ -14,6 +14,7 @@ use crate::backend::gpu::contracts::TensorMut;
 use crate::backend::gpu::contracts::view;
 use crate::backend::gpu::copy::htod_async;
 use crate::backend::gpu::copy::pinned_zeros;
+use crate::backend::gpu::engine::moe::residency::{Events, Reader, Ticket};
 use crate::backend::gpu::ops::attention::flash::Flash;
 use crate::backend::gpu::ops::attention::flash::Query;
 use crate::backend::gpu::ops::attention::flash::Shape;
@@ -24,25 +25,29 @@ use crate::backend::gpu::ops::mhc::HcRounding;
 use crate::backend::gpu::ops::mhc::HcUpdate;
 use crate::backend::gpu::ops::mhc::MhcOps;
 use crate::backend::gpu::{
-    CudaEvent, CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, DevicePtrMut,
-    DeviceRepr, LaunchConfig, PinnedHostSlice, PushKernelArg,
+    CudaFunction, CudaModule, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, DeviceRepr,
+    LaunchConfig, PinnedHostSlice, PushKernelArg,
 };
-use crate::experts::disk::{AlignedBytes, SpanReader};
+use crate::experts::catalogue::{ExpertCatalogue, ExpertGeometry};
 use crate::format::checkpoint::MappedCheckpoint;
+use crate::format::checkpoint::TensorEntry;
 use crate::format::checkpoint::TensorManifest;
 use crate::models::magi2::MODALITIES;
 use crate::models::magi2::Magi2Moe;
 use crate::models::magi2::Magi2Spec;
 use anyhow::{Context, Result, ensure};
 use half::bf16;
-use std::{collections::HashMap, path::Path, rc::Rc, sync::Arc};
+use std::{
+    collections::VecDeque,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
 
 mod layer;
 mod model;
 mod pool;
-use pool::{assignment_passes, chunk_parts, passes};
-#[cfg(test)]
-use pool::{contiguous_runs, overlap, plane_at};
+use pool::{chunk_parts, passes};
 
 #[cfg(test)]
 mod tests;
@@ -204,11 +209,6 @@ fn streamed_pair_bytes(spec: &Magi2Spec, streamed: &[bool]) -> usize {
     peak
 }
 
-/// Expert batch size shared by runtime `Model::reservation_bytes` and pre-load `check_fit`.
-fn reservation_batch(spec: &Magi2Spec) -> usize {
-    spec.moe.experts
-}
-
 /// Pre/post adapters run outside the streamed layer interval.
 fn forward_reservation_bytes(
     spec: &Magi2Spec,
@@ -259,46 +259,11 @@ fn layer_weight_bytes(manifest: &TensorManifest, layer: usize) -> usize {
         .sum()
 }
 
-/// Where non-expert weights live between forwards: device if they fit beside a reference 5s 540p
-/// forward and two expert entries; else pinned host memory if within half of host memory; else
-/// mapped from the checkpoint.
-fn weight_placement(
-    rt: &Runtime,
-    (spec, manifest): (&Magi2Spec, &TensorManifest),
-    time_channels: usize,
-) -> Result<Placement> {
-    let weights: usize = (0..spec.layers)
-        .map(|layer| layer_weight_bytes(manifest, layer))
-        .sum();
-    let rows = [32 * 32 * 56, 218, 256];
-    let moe = spec.moe.layers.first().context("MAGI-2 has no MoE layer")?;
-    let slot: usize = ["W_gate_up", "W_down"]
-        .iter()
-        .map(|name| {
-            let key = format!("block.layers.{moe}.mlp.moe_mlp.{name}");
-            let entry = manifest
-                .entries
-                .get(&key)
-                .with_context(|| format!("{key} missing"))?;
-            let slots = *entry.shape.first().context("expert tensor rank 0")?;
-            Ok(entry.bytes / slots)
-        })
-        .sum::<Result<usize>>()?;
-    let (free, _) = rt.device.ctx.mem_get_info()?;
-    let host = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
-    Ok(
-        if free
-            >= weights
-                + forward_reservation_bytes(spec, time_channels, rows, 0, reservation_batch(spec))?
-                + 2 * slot
-        {
-            Placement::Device
-        } else if weights <= host / 2 {
-            Placement::Pinned
-        } else {
-            Placement::Mapped
-        },
-    )
+struct SupplyBudget {
+    device_reserve: usize,
+    host_reserve: usize,
+    alignment: usize,
+    unified: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -324,10 +289,8 @@ fn table_named<'a>(tables: &'a [(String, Vec<u8>)], name: &str) -> Result<&'a [u
 
 /// Rows of one dense-MLP pass.
 const MLP_ROWS: usize = 8192;
-/// Merged direct expert reads are capped at this many bytes.
-const READ_SPAN_BYTES: u64 = 16 << 20;
+const READ_SPAN_BYTES: usize = 32 << 20;
 
-type Assignment = (Vec<usize>, Vec<(usize, usize)>);
 pub(crate) type RowRuns<'a> = (&'a [(usize, usize, usize)], &'a [(usize, usize)]);
 type SetRuns<'a> = (&'a [(usize, usize, usize)], &'a [(usize, usize, usize)]);
 type Offset<'a> = (&'a CudaSlice<bf16>, usize);
@@ -392,53 +355,46 @@ struct MoeWeights {
 
 /// One MoE layer's `W_gate_up` and `W_down` in their shards.
 struct ExpertFiles {
-    readers: Vec<SpanReader>,
-    starts: [u64; 2],
-    bytes: [u64; 2],
+    dir: PathBuf,
+    planes: [TensorEntry; 2],
 }
 
-struct Entries {
-    tags: Vec<Option<(usize, usize)>>,
-    held: HashMap<(usize, usize), usize>,
-    fixed: usize,
-    homes: usize,
-    cursor: usize,
+#[derive(Clone, Copy)]
+enum Batch {
+    Device(usize),
+    Host(usize),
+    Disk,
 }
 
-struct Prepared {
-    layer: usize,
-    entries: Vec<usize>,
-    copies: Vec<(usize, usize)>,
+struct SupplyPlan {
+    width: usize,
+    device: usize,
+    host: usize,
+    ring: usize,
+    depth: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LayerCounters {
-    pub steps: u64,
-    pub union: u64,
-    pub overlap: u64,
-    pub device_hits: u64,
-    pub host_hits: u64,
-    pub disk_reads: u64,
-    pub prefetched: u64,
-}
-
-/// Device expert entries shared by every MoE layer, over a pinned host cache of slots (2 planes:
-/// `W_gate_up` and `W_down`).
+/// The reader drains DMA before the device batches and pinned cache are dropped.
 pub struct ExpertPool {
-    half: bool,
-    entries: [CudaSlice<u8>; 2],
-    bytes: [usize; 2],
-    capacity: usize,
-    tags: Entries,
-    host: PinnedHostSlice<u8>,
-    host_tags: Entries,
+    reader: Reader,
+    rt: Rc<Runtime>,
+    admitted: [usize; 3],
+    turn: usize,
+    failed: bool,
+    indices: Vec<usize>,
+    layers: Rc<Vec<Layer>>,
     copy: Arc<CudaStream>,
-    prefetched: Option<CudaEvent>,
-    copied: Option<CudaEvent>,
-    scratch: Option<AlignedBytes>,
-    moe_layers: Vec<usize>,
-    unions: HashMap<usize, Vec<usize>>,
-    counters: std::collections::BTreeMap<usize, LayerCounters>,
+    entries: Vec<CudaSlice<u8>>,
+    host: Vec<PinnedHostSlice<bf16>>,
+    batches: Vec<Batch>,
+    order: Vec<usize>,
+    pending: VecDeque<(usize, u32)>,
+    issued: usize,
+    width: usize,
+    gate_bytes: usize,
+    events: Events,
+    consumed: [Option<Ticket>; 2],
+    ready: Option<(usize, usize, Ticket)>,
     loaded: u64,
 }
 
@@ -657,7 +613,8 @@ pub struct Velocity {
 /// (unweighted F32 RMSNorm and F32 linear for video and audio rows).
 pub struct Model {
     rt: Rc<Runtime>,
-    layers: Vec<Layer>,
+    dir: PathBuf,
+    manifest: TensorManifest,
     checkpoint: MappedCheckpoint,
     spec: Magi2Spec,
     time_channels: usize,

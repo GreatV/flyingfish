@@ -44,6 +44,32 @@ pub struct SpanPlan {
     packed_waves: Vec<(u32, u32, u32)>,
 }
 
+/// Whole-slot subranges of a continuous expert batch with a bounded contribution buffer.
+#[cfg(feature = "cuda")]
+pub(crate) fn contribution_ranges(
+    offset: &[usize],
+    batch: std::ops::Range<usize>,
+    rows: usize,
+) -> Result<Vec<std::ops::Range<usize>>> {
+    ensure!(batch.end < offset.len(), "expert batch outside offsets");
+    let mut ranges = Vec::new();
+    let mut start = batch.start;
+    for slot in batch.clone() {
+        let n = offset[slot + 1]
+            .checked_sub(offset[slot])
+            .context("expert offsets decrease")?;
+        ensure!(n <= rows, "expert {slot} exceeds {rows} contribution rows");
+        if offset[slot + 1] - offset[start] > rows {
+            ranges.push(start..slot);
+            start = slot;
+        }
+    }
+    if offset[batch.end] != offset[start] {
+        ranges.push(start..batch.end);
+    }
+    Ok(ranges)
+}
+
 impl SpanPlan {
     /// Setup-time allocation for one geometry's experts and `staging_slots`-expert cohorts;
     /// `workers` is the service table's selected worker count.
