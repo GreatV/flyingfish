@@ -300,6 +300,70 @@ fn ordered_batches_bound_contribution_rows() -> Result<()> {
     Ok(())
 }
 
+fn rolling_grid(spec: &Magi2Spec, tables: &[usize], stream: usize) -> Result<()> {
+    use crate::generate::prefill::{device_reserve, host_reserve};
+    let rows = [115_200, 218, 35];
+    let mut rolled = 0;
+    for vram in 12..=24 {
+        for host in 16..=64 {
+            let (gpu, ram) = (vram << 30, host << 30);
+            let budget = SupplyBudget {
+                segment: 32 << 20,
+                page: 2 << 20,
+                device_reserve: device_reserve(gpu),
+                host_reserve: host_reserve(ram),
+                alignment: 4096,
+                unified: false,
+                expert_sub: Some(8192),
+            };
+            let Ok((width, gpu)) = budget.select(spec, rows, (gpu - (512 << 20), ram)) else {
+                continue;
+            };
+            let batch = width * 6 * EXPERT_WIDTH * spec.moe.expert_ffn;
+            let (keep, _) = forward_plan(
+                spec,
+                budget.page,
+                rows,
+                stream,
+                width,
+                Some(gpu - budget.staging(spec, batch)),
+                budget.expert_sub,
+            )?;
+            let n = spec.moe.heads * spec.moe.experts / width;
+            let mut ram = ram - budget.host_reserve - SupplyBudget::forward_host_bytes(spec, rows);
+            let space = gpu - keep;
+            let (d, r) = budget.rolling(
+                spec,
+                tables,
+                (space, ram),
+                (batch, n, 2, n - 3),
+                (4.9e9, 19.2e9, 0.56),
+            );
+            if d == 2 {
+                continue;
+            }
+            rolled += 1;
+            let len = batch + 2 * budget.alignment;
+            let mut leaves = 0;
+            let available =
+                space - (d * batch.next_multiple_of(budget.page)).next_multiple_of(budget.segment);
+            let mut pin = |n, b| budget.pin(n, b, available, &mut ram, &mut leaves);
+            assert_eq!(pin(4, len), 4);
+            for (i, &bytes) in tables.iter().enumerate() {
+                if !spec.moe.layers.contains(&i) {
+                    assert_eq!(pin(1, budget.pinned_layer(bytes)), 1);
+                }
+            }
+            assert_eq!(pin(2, budget.buffer(spec, 2)), 2);
+            assert_eq!(pin(r - 4, len), r - 4);
+            assert!(leaves.next_multiple_of(budget.page) <= available && r >= d + 2);
+        }
+    }
+    assert!(rolled > 0 && rolled < 13 * 49);
+    println!("MAGI2_ROLL_GRID points={} rolling={rolled}", 13 * 49);
+    Ok(())
+}
+
 /// Official release `Magi2Spec` activation sizing and streamed-pair reservation.
 #[test]
 fn forward_bytes_and_streamed_reservation_match_official_spec() -> Result<()> {
@@ -366,6 +430,34 @@ fn forward_bytes_and_streamed_reservation_match_official_spec() -> Result<()> {
             unified,
             expert_sub: None,
         };
+        if !unified {
+            let batch = 384 << 20;
+            let dma = 19.2e9;
+            let tables: Vec<_> = (0..spec.layers)
+                .map(|i| layer_bytes(&spec, i, |n| n) - 24)
+                .collect();
+            let dense = budget.pinned_layer(tables[0]);
+            let moe = budget.buffer(&spec, 2);
+            let charge = |n: usize| n + n.div_ceil(4096) * 32;
+            let ram = 4 * charge(dense) + 2 * charge(moe) + 64 * charge(batch + 8192);
+            let run = |gpu, ram, dma| {
+                budget.rolling(
+                    &spec,
+                    &tables,
+                    (gpu, ram),
+                    (batch, 64, 2, 61),
+                    (4.9e9, dma, 0.56),
+                )
+            };
+            let gpu = 10 << 30;
+            let (slots, ring) = run(gpu, ram, dma);
+            assert!(slots > 2 && slots < ring);
+            assert_eq!(ring, 64);
+            assert_eq!(run(gpu, ram - 1, dma), (2, 61));
+            assert_eq!(run(2 * batch, ram, dma), (2, 61));
+            assert_eq!(run(gpu, ram, 64.0 * batch as f64 / 0.56), (2, 61));
+            rolling_grid(&spec, &tables, stream)?;
+        }
         let min = budget.minimum(&spec, rows, 1)?;
         assert_eq!(budget.select(&spec, rows, min)?.0, 1);
         assert!(budget.select(&spec, rows, (min.0 - 1, min.1)).is_err());
@@ -1773,8 +1865,9 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
         println!("MAGI2_DIRTY shape={tag} pattern=0xff bit_eq=true");
         println!("MAGI2_STREAMED shape={tag} peak={peak} reservation={keep} bit_eq=true");
         let slots = spec.moe.layers.len() * spec.moe.heads * spec.moe.experts;
-        for (device, host) in [(0, slots / 2), (0, 0), (2, 2)] {
+        for (device, host, staging) in [(0, slots / 2, 2), (0, 0, 2), (2, 2, 2), (0, 0, 3)] {
             let mut split = model.supply(SupplyPlan {
+                staging,
                 width: 2,
                 device,
                 host,
@@ -1804,6 +1897,14 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
             }
             split.start()?;
             assert!(split.start().is_err());
+            if staging > 2 {
+                split.prefetch()?;
+                let slot = &mut split.ready.front_mut().unwrap().1;
+                *slot = (*slot + 1) % staging;
+                let first = spec.moe.layers[0];
+                assert!(split.acquire(&model.rt.device.stream, first, 0).is_err());
+                println!("MAGI2_ROLL staging={staging} wrong_slot_rejected=true");
+            }
         }
     }
 
