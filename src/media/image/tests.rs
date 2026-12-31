@@ -14,7 +14,6 @@ fn lanczos_u8_matches_rgb_and_rgba_goldens() -> Result<()> {
             })
             .collect(),
     };
-    let merged = resize_separable(&rgb, 97, 263, (lanczos, 3.0));
     let f64_pixels = resize_lanczos(&rgb.pixels, [263, 263, 3], [263, 97], ResizeRounding::F64)?;
     let fixed = resize_lanczos(
         &rgb.pixels,
@@ -22,8 +21,11 @@ fn lanczos_u8_matches_rgb_and_rgba_goldens() -> Result<()> {
         [263, 97],
         ResizeRounding::Fixed22,
     )?;
-    ensure!(f64_pixels == merged, "merged H3 F64 Lanczos bytes changed");
-    let differing = fixed.iter().zip(&merged).filter(|(a, b)| a != b).count();
+    let differing = fixed
+        .iter()
+        .zip(&f64_pixels)
+        .filter(|(a, b)| a != b)
+        .count();
     ensure!(
         differing > 0,
         "Lanczos rounding control did not discriminate"
@@ -1254,5 +1256,156 @@ fn parallel_lanczos_and_header_guards_are_bit_exact_and_reject_bogus_headers() -
             assert_eq!(fast, serial, "Lanczos mismatch channels={channels}");
         }
     }
+    Ok(())
+}
+
+#[test]
+fn bicubic_fixed_int16_matches_serial_formula_and_discriminates_from_f64() {
+    let (h, w) = (119usize, 251usize);
+    let mut pixels = Vec::with_capacity(h * w * 3);
+    for y in 0..h {
+        for x in 0..w {
+            pixels.push(((x * 13 + y * 7) % 256) as u8);
+            pixels.push(((x * 5 + y * 17 + 41) % 256) as u8);
+            pixels.push(((x * 23 + y * 3 + 97) % 256) as u8);
+        }
+    }
+    let img = RgbImage {
+        width: w,
+        height: h,
+        pixels,
+    };
+    let axis_fixed = |table: &resize::WeightTable| -> (u32, Vec<i32>) {
+        let max_w = table.values.iter().fold(0.0f64, |m, &v| m.max(v.abs()));
+        let shift = (0..=22u32)
+            .rev()
+            .find(|&s| (max_w * (1u64 << s) as f64) < 32767.5)
+            .expect("normalised kernel weight exceeds int16 range");
+        let scale = (1u64 << shift) as f64;
+        let q = table
+            .values
+            .iter()
+            .map(|&v| (v * scale).round() as i32)
+            .collect();
+        (shift, q)
+    };
+    for (ow, oh) in [(384usize, 192usize), (128, 64)] {
+        let got = resize::resize_bicubic(&img, ow, oh);
+        let wt_h = coefficients_flat(w, ow, (resize::cubic, 2.0));
+        let wt_v = coefficients_flat(h, oh, (resize::cubic, 2.0));
+        let (sh, qh) = axis_fixed(&wt_h);
+        let (sv, qv) = axis_fixed(&wt_v);
+        let mut h_fixed = vec![0u8; h * ow * 3];
+        let mut h_f64 = vec![0u8; h * ow * 3];
+        for y in 0..h {
+            for (x, &(first, off, len)) in wt_h.spans.iter().enumerate() {
+                for c in 0..3 {
+                    let s_fix = (0..len).fold((1i64 << sh) >> 1, |a, i| {
+                        a + i64::from(qh[off + i])
+                            * i64::from(img.pixels[(y * w + first + i) * 3 + c])
+                    });
+                    h_fixed[(y * ow + x) * 3 + c] = (s_fix >> sh).clamp(0, 255) as u8;
+                    let s_f64 = (0..len).fold(0.0f64, |a, i| {
+                        a + wt_h.values[off + i]
+                            * f64::from(img.pixels[(y * w + first + i) * 3 + c])
+                    });
+                    h_f64[(y * ow + x) * 3 + c] = s_f64.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        let mut v_fixed = vec![0u8; oh * ow * 3];
+        let mut v_f64 = vec![0u8; oh * ow * 3];
+        for (y, &(first, off, len)) in wt_v.spans.iter().enumerate() {
+            for x in 0..ow {
+                for c in 0..3 {
+                    let s_fix = (0..len).fold((1i64 << sv) >> 1, |a, i| {
+                        a + i64::from(qv[off + i])
+                            * i64::from(h_fixed[((first + i) * ow + x) * 3 + c])
+                    });
+                    v_fixed[(y * ow + x) * 3 + c] = (s_fix >> sv).clamp(0, 255) as u8;
+                    let s_f64 = (0..len).fold(0.0f64, |a, i| {
+                        a + wt_v.values[off + i] * f64::from(h_f64[((first + i) * ow + x) * 3 + c])
+                    });
+                    v_f64[(y * ow + x) * 3 + c] = s_f64.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        assert_eq!(got, v_fixed, "bicubic fixed-int16 mismatch {ow}x{oh}");
+        let diffs = got.iter().zip(&v_f64).filter(|(a, b)| a != b).count();
+        assert!(
+            diffs > 0,
+            "bicubic did not discriminate from f64 on {ow}x{oh}"
+        );
+    }
+}
+
+/// CPU gate: MiniCPM whole-image and sliced-image preprocessing matches `AutoImageProcessor`
+/// (`MiniCPMV4_6ImageProcessor`, torchvision uint8 bicubic) with 0 bit diffs on source and refine.
+#[test]
+#[ignore = "requires FF_MINICPM_BICUBIC_REF"]
+fn minicpm_whole_and_sliced_pixels_match_autoprocessor_bitwise() -> Result<()> {
+    let ref_path = crate::test_support::env("FF_MINICPM_BICUBIC_REF")?;
+    let bytes = std::fs::read(&ref_path)?;
+    let tensors = safetensors::SafeTensors::deserialize(&bytes)?;
+    let processor = video_processor()?;
+    let mut total_diffs = 0usize;
+    let mut worst = 0.0f32;
+    for (tag, expect_sliced) in [("whole", false), ("sliced", true)] {
+        let rgb_t = tensors.tensor(&format!("{tag}_rgb"))?;
+        let &[h, w, 3] = rgb_t.shape() else {
+            anyhow::bail!("{tag}_rgb shape {:?}", rgb_t.shape());
+        };
+        let img = RgbImage {
+            width: w,
+            height: h,
+            pixels: rgb_t.data().to_vec(),
+        };
+        let out = processor.prepare_rgb(&img)?;
+        ensure!(
+            (out.grids.len() > 1) == expect_sliced,
+            "{tag}: unexpected grids {:?}",
+            out.grids
+        );
+        let expected = crate::test_support::read_f32(&tensors, &format!("{tag}_pixels"))?;
+        ensure!(
+            out.pixel_values.len() == expected.len(),
+            "{tag}: len {} != {}",
+            out.pixel_values.len(),
+            expected.len()
+        );
+        let src_patches = (out.grids[0].h * out.grids[0].w) as usize;
+        let tot_patches: usize = out.grids.iter().map(|g| (g.h * g.w) as usize).sum();
+        let row_stride = tot_patches * 14;
+        let mut src_diffs = 0usize;
+        let mut ref_diffs = 0usize;
+        let mut max_abs = 0.0f32;
+        for c in 0..3 {
+            for ky in 0..14 {
+                let base = (c * 14 + ky) * row_stride;
+                for x in 0..row_stride {
+                    let (a, b) = (out.pixel_values[base + x], expected[base + x]);
+                    max_abs = max_abs.max((a - b).abs());
+                    if a.to_bits() != b.to_bits() {
+                        if x < src_patches * 14 {
+                            src_diffs += 1;
+                        } else {
+                            ref_diffs += 1;
+                        }
+                    }
+                }
+            }
+        }
+        println!(
+            "MINICPM_BICUBIC_BITWISE case={tag} crops={} elements={} src_diffs={src_diffs} refine_diffs={ref_diffs} max_abs={max_abs:.4e}",
+            out.grids.len(),
+            expected.len()
+        );
+        total_diffs += src_diffs + ref_diffs;
+        worst = worst.max(max_abs);
+    }
+    ensure!(
+        total_diffs == 0 && worst == 0.0,
+        "MiniCPM pixel_values differ from AutoImageProcessor: total_diffs={total_diffs} max_abs={worst:.4e}"
+    );
     Ok(())
 }

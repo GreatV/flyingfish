@@ -28,7 +28,7 @@ use pack::{
 pub(crate) use resize::checked_pixels;
 pub use resize::{ResizeRounding, resize_lanczos, smart_resize, video_smart_resize};
 #[cfg(test)]
-use resize::{coefficients_flat, lanczos, resize_separable};
+use resize::{coefficients_flat, lanczos};
 const MAX_ENCODED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DECODED_VIDEO_BYTES: usize = 2 * 1024 * 1024 * 1024;
 const MAX_SOURCE_PIXELS: usize = 4 * 16_777_216;

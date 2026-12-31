@@ -73,7 +73,7 @@ pub fn video_smart_resize(
     smart_resize_frames(shape, budget)
 }
 
-fn cubic(x: f64) -> f64 {
+pub(super) fn cubic(x: f64) -> f64 {
     let x = x.abs();
     if x < 1.0 {
         ((1.5 * x - 2.5) * x) * x + 1.0
@@ -92,6 +92,7 @@ pub(super) struct WeightTable {
 struct FixedWeightTable {
     spans: Vec<(usize, usize, usize)>,
     values: Vec<i32>,
+    shift: u32,
 }
 
 /// Normalised separable weights flattened into one buffer + `(first, offset, len)` spans.
@@ -124,20 +125,32 @@ pub(super) fn coefficients_flat(
     WeightTable { spans, values }
 }
 
-fn coefficients_fixed22(
+/// Quantises separable weights to fixed-point i32 (`fixed_shift = Some(22)` for Fixed22, or
+/// `None` for the largest shift `<= 22` fitting signed 16-bit weights).
+fn coefficients_fixed(
     input: usize,
     output: usize,
     filter: (fn(f64) -> f64, f64),
+    fixed_shift: Option<u32>,
 ) -> FixedWeightTable {
     let table = coefficients_flat(input, output, filter);
+    let shift = fixed_shift.unwrap_or_else(|| {
+        let max_w = table.values.iter().fold(0.0f64, |m, &w| m.max(w.abs()));
+        (0..=22u32)
+            .rev()
+            .find(|&s| (max_w * (1u64 << s) as f64) < 32767.5)
+            .expect("normalised kernel weight exceeds int16 range")
+    });
+    let scale = (1u64 << shift) as f64;
     let values = table
         .values
         .into_iter()
-        .map(|w| (w * 4194304.0).round() as i32)
+        .map(|w| (w * scale).round() as i32)
         .collect();
     FixedWeightTable {
         spans: table.spans,
         values,
+        shift,
     }
 }
 
@@ -183,7 +196,7 @@ fn hpass_f64_rows<const C: usize>(
     }
 }
 
-fn hpass_fixed22_rows<const C: usize>(
+fn hpass_fixed_rows<const C: usize>(
     src: &[u8],
     dst: &mut [u8],
     (in_width, out_width): (usize, usize),
@@ -191,13 +204,14 @@ fn hpass_fixed22_rows<const C: usize>(
 ) {
     let in_row_bytes = in_width * C;
     let out_row_bytes = out_width * C;
+    let half = (1i64 << weights.shift) >> 1;
     for (src_row, dst_row) in src
         .chunks_exact(in_row_bytes)
         .zip(dst.chunks_exact_mut(out_row_bytes))
     {
         for (x, &(first, offset, len)) in weights.spans.iter().enumerate() {
             let taps = &weights.values[offset..offset + len];
-            let mut acc = [1i64 << 21; C];
+            let mut acc = [half; C];
             let mut p_off = first * C;
             for &w in taps {
                 let w64 = i64::from(w);
@@ -208,7 +222,7 @@ fn hpass_fixed22_rows<const C: usize>(
             }
             let out_off = x * C;
             for (d, &a) in dst_row[out_off..out_off + C].iter_mut().zip(&acc) {
-                *d = (a >> 22).clamp(0, 255) as u8;
+                *d = (a >> weights.shift).clamp(0, 255) as u8;
             }
         }
     }
@@ -242,17 +256,17 @@ fn run_hpass_f64(
     });
 }
 
-fn run_hpass_fixed22(
+fn run_hpass_fixed(
     src: &[u8],
     dst: &mut [u8],
     (height, in_width, out_width, channels): (usize, usize, usize, usize),
     weights: &FixedWeightTable,
 ) {
     let run_slice = |s: &[u8], d: &mut [u8]| match channels {
-        1 => hpass_fixed22_rows::<1>(s, d, (in_width, out_width), weights),
-        2 => hpass_fixed22_rows::<2>(s, d, (in_width, out_width), weights),
-        3 => hpass_fixed22_rows::<3>(s, d, (in_width, out_width), weights),
-        4 => hpass_fixed22_rows::<4>(s, d, (in_width, out_width), weights),
+        1 => hpass_fixed_rows::<1>(s, d, (in_width, out_width), weights),
+        2 => hpass_fixed_rows::<2>(s, d, (in_width, out_width), weights),
+        3 => hpass_fixed_rows::<3>(s, d, (in_width, out_width), weights),
+        4 => hpass_fixed_rows::<4>(s, d, (in_width, out_width), weights),
         _ => unreachable!(),
     };
     let workers = resize_workers(height * out_width, height);
@@ -308,17 +322,18 @@ fn run_vpass_f64(
     });
 }
 
-fn run_vpass_fixed22(
+fn run_vpass_fixed(
     src: &[u8],
     dst: &mut [u8],
     (out_height, row_bytes): (usize, usize),
     weights: &FixedWeightTable,
 ) {
+    let half = (1i64 << weights.shift) >> 1;
     let run_slice = |start_y: usize, out_slice: &mut [u8]| {
         let mut acc = vec![0i64; row_bytes];
         for (local_y, out_row) in out_slice.chunks_exact_mut(row_bytes).enumerate() {
             let (first, offset, len) = weights.spans[start_y + local_y];
-            acc.fill(1i64 << 21);
+            acc.fill(half);
             for (i, &w) in weights.values[offset..offset + len].iter().enumerate() {
                 let w64 = i64::from(w);
                 let src_row = &src[(first + i) * row_bytes..(first + i + 1) * row_bytes];
@@ -327,7 +342,7 @@ fn run_vpass_fixed22(
                 }
             }
             for (d, &a) in out_row.iter_mut().zip(&acc) {
-                *d = (a >> 22).clamp(0, 255) as u8;
+                *d = (a >> weights.shift).clamp(0, 255) as u8;
             }
         }
     };
@@ -345,9 +360,72 @@ fn run_vpass_fixed22(
     });
 }
 
-// Tensor-resize parity bounds: resized u8 <= 2, FP32 <= 4/255 + 4*EPS, BF16 <= that + 1/256; else bit-exact.
+#[derive(Clone, Copy)]
+enum PassMode {
+    F64,
+    Fixed(Option<u32>),
+}
+
+/// Separable horizontal-then-vertical resize on interleaved u8 pixels; unchanged axes avoid copies.
+fn resize_planes(
+    input: &[u8],
+    [height, width, channels]: [usize; 3],
+    [out_height, out_width]: [usize; 2],
+    filter: (fn(f64) -> f64, f64),
+    mode: PassMode,
+) -> Vec<u8> {
+    let horizontal: Cow<'_, [u8]> = if width == out_width {
+        Cow::Borrowed(input)
+    } else {
+        let mut buf = vec![0; height * out_width * channels];
+        let shape = (height, width, out_width, channels);
+        match mode {
+            PassMode::F64 => run_hpass_f64(
+                input,
+                &mut buf,
+                shape,
+                &coefficients_flat(width, out_width, filter),
+            ),
+            PassMode::Fixed(s) => run_hpass_fixed(
+                input,
+                &mut buf,
+                shape,
+                &coefficients_fixed(width, out_width, filter, s),
+            ),
+        }
+        Cow::Owned(buf)
+    };
+    if height == out_height {
+        return horizontal.into_owned();
+    }
+    let mut out = vec![0; out_height * out_width * channels];
+    let shape = (out_height, out_width * channels);
+    match mode {
+        PassMode::F64 => run_vpass_f64(
+            &horizontal,
+            &mut out,
+            shape,
+            &coefficients_flat(height, out_height, filter),
+        ),
+        PassMode::Fixed(s) => run_vpass_fixed(
+            &horizontal,
+            &mut out,
+            shape,
+            &coefficients_fixed(height, out_height, filter, s),
+        ),
+    }
+    out
+}
+
+/// Antialiased separable Catmull-Rom bicubic (radius 2) resize with per-axis int16 weights.
 pub(super) fn resize_bicubic(image: &RgbImage, width: usize, height: usize) -> Vec<u8> {
-    resize_separable(image, width, height, (cubic, 2.0))
+    resize_planes(
+        &image.pixels,
+        [image.height, image.width, 3],
+        [height, width],
+        (cubic, 2.0),
+        PassMode::Fixed(None),
+    )
 }
 
 /// Lanczos-3 `sinc(x) sinc(x / 3)` for `|x| < 3`, else 0.
@@ -364,36 +442,6 @@ pub(super) fn lanczos(x: f64) -> f64 {
     } else {
         0.0
     }
-}
-
-/// Separable resize with `filter` (kernel, radius): horizontal pass then vertical pass, each rounded to u8; an axis
-/// of unchanged size avoids extra copies.
-pub(super) fn resize_separable(
-    image: &RgbImage,
-    width: usize,
-    height: usize,
-    filter: (fn(f64) -> f64, f64),
-) -> Vec<u8> {
-    let horizontal: Cow<'_, [u8]> = if width == image.width {
-        Cow::Borrowed(&image.pixels)
-    } else {
-        let weights = coefficients_flat(image.width, width, filter);
-        let mut buffer = vec![0; width * image.height * 3];
-        run_hpass_f64(
-            &image.pixels,
-            &mut buffer,
-            (image.height, image.width, width, 3),
-            &weights,
-        );
-        Cow::Owned(buffer)
-    };
-    if height == image.height {
-        return horizontal.into_owned();
-    }
-    let weights = coefficients_flat(image.height, height, filter);
-    let mut result = vec![0; width * height * 3];
-    run_vpass_f64(&horizontal, &mut result, (height, width * 3), &weights);
-    result
 }
 
 #[derive(Clone, Copy)]
@@ -421,6 +469,8 @@ pub fn resize_lanczos(
             .context("Lanczos extent overflow")
     };
     ensure!(input.len() == count(height, width)?, "Lanczos input extent");
+    count(height, out_width)?;
+    count(out_height, out_width)?;
     if [height, width] == output {
         return Ok(input.to_vec());
     }
@@ -435,49 +485,11 @@ pub fn resize_lanczos(
     } else {
         Cow::Borrowed(input)
     };
-    let horizontal: Cow<'_, [u8]> = if width == out_width {
-        source
-    } else {
-        let mut target = vec![0; count(height, out_width)?];
-        match rounding {
-            ResizeRounding::F64 => {
-                let weights = coefficients_flat(width, out_width, (lanczos, 3.0));
-                run_hpass_f64(
-                    &source,
-                    &mut target,
-                    (height, width, out_width, channels),
-                    &weights,
-                );
-            }
-            ResizeRounding::Fixed22 => {
-                let weights = coefficients_fixed22(width, out_width, (lanczos, 3.0));
-                run_hpass_fixed22(
-                    &source,
-                    &mut target,
-                    (height, width, out_width, channels),
-                    &weights,
-                );
-            }
-        }
-        Cow::Owned(target)
+    let mode = match rounding {
+        ResizeRounding::F64 => PassMode::F64,
+        ResizeRounding::Fixed22 => PassMode::Fixed(Some(22)),
     };
-    let mut target = if height == out_height {
-        horizontal.into_owned()
-    } else {
-        let mut target = vec![0; count(out_height, out_width)?];
-        let row_bytes = out_width * channels;
-        match rounding {
-            ResizeRounding::F64 => {
-                let weights = coefficients_flat(height, out_height, (lanczos, 3.0));
-                run_vpass_f64(&horizontal, &mut target, (out_height, row_bytes), &weights);
-            }
-            ResizeRounding::Fixed22 => {
-                let weights = coefficients_fixed22(height, out_height, (lanczos, 3.0));
-                run_vpass_fixed22(&horizontal, &mut target, (out_height, row_bytes), &weights);
-            }
-        }
-        target
-    };
+    let mut target = resize_planes(&source, shape, output, (lanczos, 3.0), mode);
     if channels == 4 {
         for p in target.as_chunks_mut::<4>().0.iter_mut() {
             if p[3] != 0 && p[3] != 255 {
