@@ -1290,6 +1290,16 @@ fn smaps_vma_fields(addr: usize) -> Result<(usize, String)> {
 #[cfg(target_os = "linux")]
 #[test]
 fn aligned_bytes_new_huge_is_2m_aligned() -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        let page = directory_alignment(std::path::Path::new("."))? as usize;
+        let len = HUGE_PAGE_BYTES + page;
+        let slot = AlignedBytes::new_touched(len, page)?;
+        assert!(
+            matches!(slot.backing, AlignedBacking::Mapped { mapped_len, .. } if mapped_len == len)
+        );
+        assert!(slot.as_slice().iter().all(|&b| b == 0));
+    }
     let bytes = 4 << 20;
     let mut buf = AlignedBytes::new_huge(bytes, 4096)?;
     let addr = buf.as_ptr() as usize;
