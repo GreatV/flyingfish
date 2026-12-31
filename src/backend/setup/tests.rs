@@ -444,19 +444,21 @@ fn one_pool_needs_an_integrated_device_with_pageable_access_and_equal_totals() -
 }
 
 #[test]
-fn hip_pool_needs_an_integrated_device_with_registration_and_a_pool_within_memtotal() -> Result<()>
-{
+fn hip_pool_needs_an_integrated_device_with_registration() -> Result<()> {
     let gib = 1u64 << 30;
     // A discrete HIP device stops at INTEGRATED = 0: its pool total is never compared.
     assert!(!apu_pool_from((0, 1), (48 * gib, 64 * gib))?);
     assert!(!apu_pool_from((0, 0), (96 * gib, 64 * gib))?);
-    // gfx1151: hipMemGetInfo total 103079215104 B, MemTotal 131011128 kB.
+    // gfx1151 dynamic UMA: hipMemGetInfo total 103079215104 B, MemTotal 131011128 kB.
     assert!(apu_pool_from(
         (1, 1),
         (103_079_215_104, 131_011_128 * 1024)
     )?);
+    // gfx1151 fixed VRAM carveout: GTT pool 128849018880 B above MemTotal 65467004 kB.
+    assert!(apu_pool_from((1, 1), (128_849_018_880, 65_467_004 * 1024))?);
     assert!(apu_pool_from((1, 0), (103_079_215_104, 131_011_128 * 1024)).is_err());
-    assert!(apu_pool_from((1, 1), (100 * gib, 64 * gib)).is_err());
+    assert!(apu_pool_from((1, 1), (0, 64 * gib)).is_err());
+    assert!(apu_pool_from((1, 1), (96 * gib, 0)).is_err());
     Ok(())
 }
 
@@ -479,6 +481,19 @@ fn hip_pool_memory_counts_one_physical_memory() -> Result<()> {
         )?,
         (90 * gib, 96 * gib, 0)
     );
+    // GTT pool above host MemTotal: total clamps to MemTotal, free takes min(pool_free, host_available).
+    let host_total = 65_467_004u64 * 1024;
+    let host_avail = 64_972_402_688u64;
+    let pool_free = 64_371_691_520usize;
+    let pool_total = 128_849_018_880usize;
+    assert_eq!(
+        apu_pool_memory((pool_free, pool_total), (host_avail, host_total))?,
+        (pool_free, host_total as usize, 0)
+    );
+    assert_eq!(
+        apu_pool_memory((pool_free, pool_total), (40 * gib as u64, host_total))?,
+        (40 * gib, host_total as usize, 0)
+    );
     assert!(
         apu_pool_memory(
             (97 * gib, 96 * gib),
@@ -486,13 +501,8 @@ fn hip_pool_memory_counts_one_physical_memory() -> Result<()> {
         )
         .is_err()
     );
-    assert!(
-        apu_pool_memory(
-            (10 * gib, 96 * gib),
-            ((120 * gib) as u64, (64 * gib) as u64)
-        )
-        .is_err()
-    );
+    assert!(apu_pool_memory((0, 0), ((40 * gib) as u64, (64 * gib) as u64)).is_err());
+    assert!(apu_pool_memory((0, 96 * gib), (0, 0)).is_err());
     Ok(())
 }
 

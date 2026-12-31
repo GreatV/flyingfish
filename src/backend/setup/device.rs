@@ -140,7 +140,7 @@ pub(crate) fn unified_pool_from(
 }
 
 /// One memory pool of host and device on an integrated HIP device: the device reaches host memory through
-/// registration, and its pool is never larger than the host's memory.
+/// registration, and its effective backing is bounded by host `MemTotal`.
 #[cfg(any(test, feature = "rocm"))]
 pub(crate) fn apu_pool_from(
     (integrated, host_register): (i32, i32),
@@ -154,14 +154,14 @@ pub(crate) fn apu_pool_from(
         "integrated HIP device without host memory registration"
     );
     ensure!(
-        pool_total <= host_total,
-        "integrated HIP device with a pool of {pool_total} B above host MemTotal {host_total} B"
+        pool_total > 0 && host_total > 0,
+        "integrated HIP device with empty pool ({pool_total} B) or host MemTotal ({host_total} B)"
     );
     Ok(true)
 }
 
-/// The one pool of an integrated HIP device: the bytes the device reaches now lie within the free part of its
-/// pool and within the host's available memory, and the pool's total is what hipMemGetInfo reports.
+/// The one pool of an integrated HIP device: free bytes are `min(pool_free, host_available)` and total
+/// bytes are `min(pool_total, host_total)`.
 #[cfg(any(test, feature = "rocm"))]
 pub(crate) fn apu_pool_memory(
     (pool_free, pool_total): (usize, usize),
@@ -170,10 +170,10 @@ pub(crate) fn apu_pool_memory(
     let host_total = usize::try_from(host_total)?;
     let host_available = usize::try_from(host_available)?.min(host_total);
     ensure!(
-        pool_free <= pool_total && pool_total <= host_total,
+        pool_total > 0 && host_total > 0 && pool_free <= pool_total,
         "invalid HIP pool sample: free={pool_free} total={pool_total} host MemTotal {host_total}"
     );
-    Ok((pool_free.min(host_available), pool_total, 0))
+    Ok((pool_free.min(host_available), pool_total.min(host_total), 0))
 }
 
 impl DeviceInfo {
