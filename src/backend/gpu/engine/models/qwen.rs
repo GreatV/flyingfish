@@ -1456,10 +1456,14 @@ impl Engine {
             ids.len(),
             self.capacity
         );
+        let active_layers = self
+            .qwen
+            .as_ref()
+            .and_then(|q| q.layer_exit)
+            .map_or(self.config.num_hidden_layers, |limit| limit + 1);
         ensure!(
-            last < self.config.num_hidden_layers,
-            "layer exit {last} outside {} layers",
-            self.config.num_hidden_layers
+            last < active_layers,
+            "layer exit {last} outside {active_layers} loaded layers"
         );
         let hidden = self.model_spec.hidden as usize;
         let result = (|| -> Result<Vec<bf16>> {
@@ -1486,6 +1490,14 @@ impl Engine {
                     mask: crate::backend::Mask::Causal,
                 };
                 self.prepare_step(step)?;
+                if let Some(src) = self.qwen.as_ref().and_then(|q| q.embed_source.as_ref()) {
+                    let gathered = crate::backend::gpu::weights::WeightCatalog::gather_embed_rows(
+                        src,
+                        &ids[start..start + rows],
+                        self.device.info.arch.fp16_stored_half(),
+                    )?;
+                    stream.memcpy_htod(&gathered, &mut self.work.x.slice_mut(..rows * hidden))?;
+                }
                 let mut trace: Option<Target<'_>> = None;
                 self.run_operator(crate::backend::Operator::Embed, 0, step, &mut trace)?;
                 for layer in 0..=last {

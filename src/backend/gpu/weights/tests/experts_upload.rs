@@ -494,14 +494,16 @@ fn dense_host_fixed_reserves_shard_aligned_staging_extent() -> Result<()> {
                 crate::generate::prefill::host_reserve(avail_all_disk),
                 base_reserve
             );
-            let (fixed, plan) = WeightCatalog::dense_host_fixed(
+            let (fixed, plan, upload_slot) = WeightCatalog::dense_host_fixed(
                 &layers,
                 &ranges,
                 2 * per_layer,
                 avail_all_disk,
                 workers,
                 false,
+                true,
             )?;
+            assert!(!upload_slot);
             assert_eq!(
                 plan.host_bytes, 0,
                 "workers {workers} alignment {alignment}"
@@ -518,14 +520,16 @@ fn dense_host_fixed_reserves_shard_aligned_staging_extent() -> Result<()> {
                 crate::generate::prefill::host_reserve(available),
                 base_reserve
             );
-            let (fixed, plan) = WeightCatalog::dense_host_fixed(
+            let (fixed, plan, upload_slot) = WeightCatalog::dense_host_fixed(
                 &layers,
                 &ranges,
                 2 * per_layer,
                 available,
                 workers,
                 false,
+                true,
             )?;
+            assert!(!upload_slot);
             let (host, disk_layers) = if alignment == 4096 {
                 (per_layer, 15)
             } else {
@@ -547,32 +551,97 @@ fn dense_host_fixed_reserves_shard_aligned_staging_extent() -> Result<()> {
     let ranges: [(_, u64, u64, u64); 16] = std::array::from_fn(|layer| (layer, offset, len, 4096));
     let spawned = 4 * (per_layer + staging_4096);
     let available = base_reserve + spawned + per_layer;
-    let (fixed, plan) = WeightCatalog::dense_host_fixed(
+    let (fixed, plan, upload_slot) = WeightCatalog::dense_host_fixed(
         &layers,
         &ranges,
         2 * per_layer + spawned,
         available,
         4,
         true,
+        true,
     )?;
+    assert!(!upload_slot);
     assert_eq!(
         (fixed, plan.host_bytes, plan.resident_bytes, plan.disk_bytes),
         (base_reserve + spawned, 0, 0, 16 * per_layer)
     );
-    let (_, plan) = WeightCatalog::dense_host_fixed(
+    let (_, plan, upload_slot) = WeightCatalog::dense_host_fixed(
         &layers,
         &ranges,
         3 * per_layer + spawned,
         available,
         4,
         true,
+        true,
     )?;
+    assert!(!upload_slot);
     assert_eq!(
         (plan.host_bytes, plan.resident_bytes, plan.disk_bytes),
         (0, per_layer, 15 * per_layer)
     );
     assert!(
-        WeightCatalog::dense_host_fixed(&layers, &ranges, 2 * per_layer, available, 4, true)
+        WeightCatalog::dense_host_fixed(&layers, &ranges, 2 * per_layer, available, 4, true, true)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn layer_exit_dense_streams_one_visit_and_caches_multi_visit() -> Result<()> {
+    let active = 62usize;
+    let per_layer = 773usize << 20;
+    let layers = vec![per_layer; active];
+    let ranges: Vec<_> = (0..active)
+        .map(|i| (i, 4096u64, per_layer as u64, 4096u64))
+        .collect();
+    let (budget, available, total_active) = (16usize << 30, 42usize << 30, active * per_layer);
+    let (fixed1, plan1, upload_slot1) =
+        WeightCatalog::dense_host_fixed(&layers, &ranges, budget, available, 2, false, false)?;
+    let reads1 = plan1.resident_bytes + plan1.host_bytes + plan1.disk_bytes;
+    assert_eq!(
+        (
+            plan1.resident_bytes,
+            plan1.host_bytes,
+            plan1.disk_bytes,
+            reads1
+        ),
+        (0, 0, total_active, total_active)
+    );
+    assert!(
+        upload_slot1
+            && plan1
+                .slots
+                .iter()
+                .enumerate()
+                .all(|(i, s)| *s == Some(i % 2))
+            && plan1.host.iter().all(|&h| !h)
+            && fixed1 < 8usize << 30
+    );
+    // Tight host RAM fits the base workers without the extra upload slot: upload_slot falls back.
+    let base_supply = fixed1 - crate::generate::prefill::host_reserve(available) - per_layer;
+    let tight = base_supply + (base_supply / 3) + (1usize << 20);
+    let (fixed_tight, _, upload_slot_tight) =
+        WeightCatalog::dense_host_fixed(&layers, &ranges, budget, tight, 2, false, false)?;
+    assert!(!upload_slot_tight && fixed_tight <= tight);
+    // Unified pool never enables the discrete upload slot.
+    let (_, _, upload_slot_unified) =
+        WeightCatalog::dense_host_fixed(&layers, &ranges, budget, available, 2, true, false)?;
+    assert!(!upload_slot_unified);
+    let (_, plan3, upload_slot3) =
+        WeightCatalog::dense_host_fixed(&layers, &ranges, budget, available, 2, false, true)?;
+    let reads3 = plan3.resident_bytes + plan3.host_bytes + 3 * plan3.disk_bytes;
+    assert!(
+        !upload_slot3
+            && plan3.resident_bytes > 0
+            && plan3.host_bytes > 0
+            && reads3 < 3 * total_active
+    );
+    assert!(
+        WeightCatalog::dense_host_fixed(&layers, &ranges, per_layer, available, 2, false, false)
+            .is_err()
+    );
+    assert!(
+        WeightCatalog::dense_host_fixed(&layers, &ranges, budget, per_layer, 2, false, false)
             .is_err()
     );
     Ok(())

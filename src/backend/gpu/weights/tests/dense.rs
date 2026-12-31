@@ -201,7 +201,7 @@ fn block_fp8_dense_layers_stream_published_bytes_gpu() -> Result<()> {
             &spec,
             &device,
             (0, 0, 0),
-            false,
+            (false, None),
             (free, total, 64 << 30),
         )
     };
@@ -213,7 +213,7 @@ fn block_fp8_dense_layers_stream_published_bytes_gpu() -> Result<()> {
             &spec,
             &d,
             (0, 0, 0),
-            false,
+            (false, None),
             (free, total, 64 << 30),
         );
         let refusal = outcome

@@ -161,7 +161,14 @@ pub(super) fn streamed_matrix_dtypes(
 }
 
 impl WeightCatalog {
-    #[cfg(any(feature = "cuda", feature = "rocm", test))]
+    fn truncate_layer_exit(manifest: &mut TensorManifest, last: usize) {
+        for entry in manifest.entries.values_mut() {
+            if entry.layer.is_none_or(|layer| layer as usize > last) {
+                entry.load = false;
+            }
+        }
+    }
+
     pub(super) fn dense_host_fixed(
         layers: &[usize],
         ranges: &[(usize, u64, u64, u64)],
@@ -169,7 +176,8 @@ impl WeightCatalog {
         available_host: usize,
         supply_workers: usize,
         unified_pool: bool,
-    ) -> Result<(usize, crate::generate::prefill::DensePlacement)> {
+        allow_cache: bool,
+    ) -> Result<(usize, crate::generate::prefill::DensePlacement, bool)> {
         use crate::generate::prefill::DensePlacement;
         let mut layer_staging = vec![0usize; layers.len()];
         for &(layer, offset, len, alignment) in ranges {
@@ -184,12 +192,21 @@ impl WeightCatalog {
             !layers.is_empty() && layer_staging.iter().all(|&n| n > 0),
             "invalid dense layer staging extent"
         );
+        let slot_cap = (!allow_cache)
+            .then(|| {
+                layers
+                    .len()
+                    .min(2)
+                    .checked_mul(layers.iter().copied().max().unwrap_or(0))
+                    .context("dense slot extent overflow")
+            })
+            .transpose()?;
         let base_reserve = crate::generate::prefill::host_reserve(available_host);
-        if !unified_pool && available_host >= base_reserve {
+        if allow_cache && !unified_pool && available_host >= base_reserve {
             let host_only =
                 DensePlacement::new(layers, None, budget, available_host - base_reserve)?;
             if host_only.disk_bytes == 0 {
-                return Ok((base_reserve, host_only));
+                return Ok((base_reserve, host_only, false));
             }
         }
         // The charge assumed never falls below the charge the plan needs: one slot and one
@@ -205,18 +222,25 @@ impl WeightCatalog {
             );
             // On one pool no layer is pinned and the staging is taken out of the device budget,
             // which already holds the pool's reserve.
-            let plan = if unified_pool {
-                DensePlacement::new(
-                    layers,
-                    None,
-                    budget
-                        .checked_sub(host_fixed - base_reserve)
-                        .context("dense pinned staging exceeds the device budget of one pool")?,
-                    0,
-                )?
+            let dev_avail = if unified_pool {
+                budget
+                    .checked_sub(host_fixed - base_reserve)
+                    .context("dense pinned staging exceeds the device budget of one pool")?
             } else {
-                DensePlacement::new(layers, None, budget, available_host - host_fixed)?
+                budget
             };
+            let (dev_budget, host_budget) = match slot_cap {
+                Some(cap) => {
+                    ensure!(
+                        dev_avail >= cap,
+                        "dense streaming slots exceed device budget"
+                    );
+                    (cap, 0)
+                }
+                None if unified_pool => (dev_avail, 0),
+                None => (dev_avail, available_host - host_fixed),
+            };
+            let plan = DensePlacement::new(layers, None, dev_budget, host_budget)?;
             let disk: Vec<usize> = (0..layers.len())
                 .filter(|&i| plan.slots[i].is_some() && !plan.host[i])
                 .collect();
@@ -232,7 +256,14 @@ impl WeightCatalog {
             .checked_add(base_reserve)
             .context("dense host staging overflow")?;
             if required <= host_fixed {
-                return Ok((host_fixed, plan));
+                let extra = (!allow_cache && !unified_pool && !disk.is_empty())
+                    .then_some(plan.slot_bytes)
+                    .filter(|&b| {
+                        host_fixed
+                            .checked_add(b)
+                            .is_some_and(|total| total <= available_host)
+                    });
+                return Ok((host_fixed + extra.unwrap_or(0), plan, extra.is_some()));
             }
             host_fixed = required;
         }
@@ -415,7 +446,27 @@ impl WeightCatalog {
             spec,
             d,
             (transient_bytes, media_bytes, host_bytes),
-            prefix_cache,
+            (prefix_cache, None),
+            (free, total, host),
+        )
+    }
+
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    pub(crate) fn load_dense_layer_exit(
+        (dir, runtime): (&Path, &Path),
+        spec: &crate::model_spec::ModelSpec,
+        d: &Device,
+        (transient_bytes, media_bytes, host_bytes): (usize, usize, usize),
+        exit: (usize, usize),
+    ) -> Result<Self> {
+        let (free, total, _) = d.pool_memory()?;
+        let host = usize::try_from(crate::backend::setup::host_memory(Path::new("/"))?)?;
+        Self::load_dense_measured(
+            (dir, runtime),
+            spec,
+            d,
+            (transient_bytes, media_bytes, host_bytes),
+            (false, Some(exit)),
             (free, total, host),
         )
     }
@@ -432,7 +483,7 @@ impl WeightCatalog {
         for entry in manifest
             .entries
             .values()
-            .filter(|entry| entry.is_linear_projection())
+            .filter(|entry| entry.load && entry.is_linear_projection())
         {
             let Some(layer) = entry.layer else { continue };
             let alignment = if let Some(&align) = shard_alignments.get(&entry.shard) {
@@ -459,7 +510,7 @@ impl WeightCatalog {
         spec: &crate::model_spec::ModelSpec,
         d: &Device,
         (transient_bytes, media_bytes, host_bytes): (usize, usize, usize),
-        prefix_cache: bool,
+        (prefix_cache, layer_exit): (bool, Option<(usize, usize)>),
         (free, total, available_host): (usize, usize, usize),
     ) -> Result<Self> {
         use crate::generate::prefill::DensePlacement;
@@ -477,7 +528,16 @@ impl WeightCatalog {
             d.info.arch
         );
         let mapped = MappedCheckpoint::open(dir)?;
-        let manifest = mapped.manifest(spec, crate::format::checkpoint::LoadPolicy::TextOnly)?;
+        let mut manifest =
+            mapped.manifest(spec, crate::format::checkpoint::LoadPolicy::TextOnly)?;
+        if let Some((last, visits)) = layer_exit {
+            ensure!(
+                last < spec.layers.len() && visits > 0,
+                "invalid layer exit ({last}, visits={visits}) for {} layers",
+                spec.layers.len()
+            );
+            Self::truncate_layer_exit(&mut manifest, last);
+        }
         // Block-FP8: the largest layer's dequant arena, which the engine allocates beside the placed weights.
         let arena = if matches!(
             spec.linear_format,
@@ -517,14 +577,17 @@ impl WeightCatalog {
         let budget = DENSE_BUDGET
             .with(|replaced| replaced.get())
             .unwrap_or(budget);
-        let preliminary = DensePlacement::new(&layers, None, budget, 0)?;
-        if preliminary.slot_bytes == 0 {
+        let active_layers = layer_exit.map_or(&layers[..], |(last, _)| &layers[..=last]);
+        let allow_cache = layer_exit.is_none_or(|(_, visits)| visits > 1);
+        let preliminary = DensePlacement::new(active_layers, None, budget, 0)?;
+        if (allow_cache || active_layers.len() <= 2) && preliminary.slot_bytes == 0 {
             return Self::load_inner(
                 dir,
                 spec,
                 d,
                 crate::format::checkpoint::LoadPolicy::TextOnly,
                 prefix_cache,
+                layer_exit.map(|(last, _)| last),
             );
         }
         let ranges = Self::dense_ranges(dir, &manifest)?;
@@ -541,14 +604,32 @@ impl WeightCatalog {
             Some(runtime),
         )?
         .workers;
-        let (_, plan) = Self::dense_host_fixed(
-            &layers,
+        let (_, mut plan, upload_slot) = Self::dense_host_fixed(
+            active_layers,
             &ranges,
             budget,
             available_host,
             supply_workers,
             d.unified_pool()?,
+            allow_cache,
         )?;
+        if layer_exit.is_some() {
+            plan.slots.resize(layers.len(), None);
+            plan.host.resize(layers.len(), false);
+        }
+        ensure!(
+            plan.slot_bytes > 0,
+            "dense streaming placement produced zero slot bytes for {} active layers",
+            active_layers.len()
+        );
+        let disk_layers = (0..layers.len())
+            .filter(|&i| plan.slots[i].is_some() && !plan.host[i])
+            .count();
+        let supply_slots = if disk_layers > 0 {
+            supply_workers.min(disk_layers) + usize::from(upload_slot)
+        } else {
+            0
+        };
         #[cfg(feature = "cuda")]
         let (memory_bus_bits, copy_engines) = (
             d.ctx
@@ -564,18 +645,18 @@ impl WeightCatalog {
         if crate::backend::diagnostics_enabled() {
             eprintln!(
                 "{}",
-                serde_json::json!({"dense_placement": &plan, "fixed_bytes": fixed, "transient_bytes": transient_bytes, "host_available_bytes": available_host, "copy_engines": copy_engines, "memory_bus_bits": memory_bus_bits, "sms": d.info.sms})
+                serde_json::json!({"dense_placement": &plan, "fixed_bytes": fixed, "transient_bytes": transient_bytes, "host_available_bytes": available_host, "supply_workers": supply_workers, "supply_slots": supply_slots, "copy_engines": copy_engines, "memory_bus_bits": memory_bus_bits, "sms": d.info.sms})
             );
         }
         let started = Instant::now();
-        let mut dense = DenseStreaming::new(
+        let mut dense = DenseStreaming::new_with_upload_slot(
             dir,
             &manifest,
             plan,
             d,
             order.as_deref(),
-            None,
-            supply_workers,
+            layer_exit.map(|(_, visits)| visits),
+            (supply_workers, upload_slot),
         )?;
         let mut offsets = vec![0; layers.len()];
         let gemma = matches!(
@@ -762,6 +843,107 @@ impl WeightCatalog {
         })
     }
 
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    pub fn take_layer_exit_globals(&self, d: &Device) -> Result<Weights> {
+        Ok(Weights {
+            embed: None,
+            norm: None,
+            head: d.stream.alloc_zeros::<bf16>(0)?,
+            layers: Vec::new(),
+            bytes: self.bytes,
+        })
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn layer_exit_embed(
+        &self,
+        dir: &Path,
+    ) -> Result<(std::path::PathBuf, String, u64, [usize; 2])> {
+        let (name, e) = self
+            .manifest
+            .entries
+            .iter()
+            .find(|(n, e)| {
+                e.layer.is_none()
+                    && e.dtype == Dtype::BF16
+                    && e.shape.len() == 2
+                    && n.ends_with("embed_tokens.weight")
+            })
+            .context("layer-exit BF16 embed_tokens entry missing")?;
+        let base = e
+            .data_start
+            .checked_add(e.data_offsets[0])
+            .context("embed offset overflow")?;
+        Ok((
+            dir.join(&e.shard),
+            name.clone(),
+            base,
+            [e.shape[0], e.shape[1]],
+        ))
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn gather_embed_rows(
+        (path, name, base, [vocab, hidden]): &(std::path::PathBuf, String, u64, [usize; 2]),
+        ids: &[u32],
+        fp16: bool,
+    ) -> Result<Vec<bf16>> {
+        let row_bytes = hidden.checked_mul(2).context("embed row overflow")?;
+        let mut by_id: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for (pos, &id) in ids.iter().enumerate() {
+            ensure!(
+                (id as usize) < *vocab,
+                "token id {id} outside vocab {vocab}"
+            );
+            by_id.entry(id).or_default().push(pos);
+        }
+        let unique: Vec<(u32, Vec<usize>)> = by_id.into_iter().collect();
+        let reqs: Vec<(u64, u64)> = unique
+            .iter()
+            .map(|&(id, _)| {
+                Ok((
+                    base.checked_add(u64::from(id) * row_bytes as u64)
+                        .context("embed offset overflow")?,
+                    row_bytes as u64,
+                ))
+            })
+            .collect::<Result<_>>()?;
+        let reader = crate::experts::disk::SpanReader::open(path, true)?;
+        let align = reader.alignment;
+        let chunk = (row_bytes as u64 + 2 * align) & !(align - 1);
+        let mut staging = crate::experts::disk::AlignedBytes::new(
+            usize::try_from(chunk)?,
+            usize::try_from(align)?,
+        )?;
+        let mut out = vec![bf16::ZERO; ids.len() * hidden];
+        let mut tmp = vec![0u8; if fp16 { row_bytes } else { 0 }];
+        reader.read_spans(&reqs, chunk, &mut staging, |index, data| {
+            let src = if fp16 {
+                tmp.copy_from_slice(data);
+                crate::format::tensors::bf16_weight_to_fp16(name, &mut tmp, false)?;
+                tmp.as_slice()
+            } else {
+                ensure!(
+                    crate::format::tensors::runtime_half_finite(data, Dtype::BF16),
+                    "{name}: nonfinite BF16 embedding row"
+                );
+                data
+            };
+            let first = unique[index].1[0] * hidden;
+            for (dst, pair) in out[first..first + hidden]
+                .iter_mut()
+                .zip(src.as_chunks::<2>().0)
+            {
+                *dst = bf16::from_bits(u16::from_le_bytes(*pair));
+            }
+            for &pos in &unique[index].1[1..] {
+                out.copy_within(first..first + hidden, pos * hidden);
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
     pub fn load(dir: &Path, spec: &crate::model_spec::ModelSpec, d: &Device) -> Result<Self> {
         Self::load_inner(
             dir,
@@ -769,6 +951,7 @@ impl WeightCatalog {
             d,
             crate::format::checkpoint::LoadPolicy::TextOnly,
             false,
+            None,
         )
     }
 
@@ -784,6 +967,7 @@ impl WeightCatalog {
             d,
             crate::format::checkpoint::LoadPolicy::TextOnly,
             true,
+            None,
         )
     }
 
@@ -793,7 +977,7 @@ impl WeightCatalog {
         d: &Device,
         policy: crate::format::checkpoint::LoadPolicy,
     ) -> Result<Self> {
-        Self::load_inner(dir, spec, d, policy, false)
+        Self::load_inner(dir, spec, d, policy, false, None)
     }
 
     fn load_inner(
@@ -802,13 +986,17 @@ impl WeightCatalog {
         d: &Device,
         policy: crate::format::checkpoint::LoadPolicy,
         hash_uploads: bool,
+        last_layer: Option<usize>,
     ) -> Result<Self> {
         let started = std::time::Instant::now();
         let phase = Instant::now();
         let mapped = MappedCheckpoint::open(dir)?;
         let mapped_open_ms = elapsed_ms(phase);
         let phase = Instant::now();
-        let manifest = mapped.manifest(spec, policy)?;
+        let mut manifest = mapped.manifest(spec, policy)?;
+        if let Some(last) = last_layer {
+            Self::truncate_layer_exit(&mut manifest, last);
+        }
         let manifest_ms = elapsed_ms(phase);
         let upload_bytes = manifest
             .entries

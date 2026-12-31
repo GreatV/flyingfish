@@ -327,11 +327,21 @@ impl Engine {
         std::fs::create_dir_all(&runtime)?;
         let device = Device::new(ordinal)?;
         check_qwen_path_arch(&device.info.arch, model_spec.architecture)?;
-        let media_bytes = match mode {
-            crate::backend::gpu::engine::SetupMode::Media { reserved_bytes } => {
-                reserved_bytes[usize::from(device.info.arch.fp16_stored_half())]
-            }
-            _ => 0,
+        let (layer_exit, media_bytes): (Option<(usize, usize)>, usize) = match mode {
+            crate::backend::gpu::engine::SetupMode::Media { reserved_bytes } => (
+                None,
+                reserved_bytes[usize::from(device.info.arch.fp16_stored_half())],
+            ),
+            #[cfg(feature = "cuda")]
+            crate::backend::gpu::engine::SetupMode::LayerExit {
+                last,
+                visits,
+                media_reserved,
+            } => (
+                Some((last, visits)),
+                media_reserved.map_or(0, |r| r[usize::from(device.info.arch.fp16_stored_half())]),
+            ),
+            _ => (None, 0),
         };
         #[cfg(feature = "cuda")]
         ensure!(
@@ -451,15 +461,25 @@ impl Engine {
             )
             .and_then(|n| n.checked_add(fixed))
             .context("dense workspace reservation overflow")?;
-            WeightCatalog::load_dense(
-                (dir, &runtime),
-                &model_spec,
-                &device,
-                transient,
-                media_bytes,
-                prefix_cache,
-                0,
-            )?
+            if let Some(exit) = layer_exit {
+                WeightCatalog::load_dense_layer_exit(
+                    (dir, &runtime),
+                    &model_spec,
+                    &device,
+                    (transient, media_bytes, 0),
+                    exit,
+                )?
+            } else {
+                WeightCatalog::load_dense(
+                    (dir, &runtime),
+                    &model_spec,
+                    &device,
+                    transient,
+                    media_bytes,
+                    prefix_cache,
+                    0,
+                )?
+            }
         } else if prefix_cache {
             WeightCatalog::load_for_prefix_cache(dir, &model_spec, &device)?
         } else {
@@ -501,7 +521,15 @@ impl Engine {
             &mut catalog,
             &device,
         )?;
-        let weights = catalog.take_globals()?;
+        #[cfg(feature = "cuda")]
+        let embed_source = layer_exit
+            .map(|_| catalog.layer_exit_embed(dir))
+            .transpose()?;
+        let weights = if layer_exit.is_some() {
+            catalog.take_layer_exit_globals(&device)?
+        } else {
+            catalog.take_globals()?
+        };
         let (mut kv_scratch, capture_checkpoint) = match early_kv {
             Some(fixed) => fixed,
             None => setup_kv()?,
@@ -511,7 +539,9 @@ impl Engine {
             None => setup_blas()?,
         };
         #[cfg(feature = "cuda")]
-        let max_dequant_bytes = (0..model_spec.layers.len())
+        let active_layers = layer_exit.map_or(model_spec.layers.len(), |(last, _)| last + 1);
+        #[cfg(feature = "cuda")]
+        let max_dequant_bytes = (0..active_layers)
             .map(|i| {
                 LayerDequantPlan::from_model(&catalog.manifest, i as u32, &model_spec)
                     .map(|p| p.bytes)
@@ -1063,6 +1093,7 @@ impl Engine {
             forward_rows: (1..=rows.min(16)).collect(),
             graphs: if expert_setup.is_some()
                 || glm
+                || layer_exit.is_some()
                 || model_spec.architecture == crate::model_spec::Architecture::EmbeddingGemma2
             {
                 Vec::new()
@@ -1144,8 +1175,12 @@ impl Engine {
             arena,
             scratch_buffer,
             kv_scratch,
-            verification,
+            (verification, layer_exit.map(|(last, _)| last)),
         )?);
+        #[cfg(feature = "cuda")]
+        if let Some(q) = engine.qwen.as_mut() {
+            q.embed_source = embed_source;
+        }
         engine
             .qwen
             .as_mut()

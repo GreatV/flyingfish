@@ -1869,7 +1869,7 @@ impl Engine {
             None,
             scratch,
             None,
-            (8, false),
+            ((8, false), None),
         )?);
         #[cfg(feature = "rocm")]
         engine.prepare_hip_fixture()?;

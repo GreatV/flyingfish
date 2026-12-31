@@ -138,6 +138,13 @@ pub(super) enum SetupMode {
     /// The conversation of a Haru checkpoint beside its backbone.
     #[cfg(feature = "cuda")]
     Haru,
+    /// Layer-exit encoding stopping after `last`: `visits == 1` streams all active layers from disk.
+    #[cfg(feature = "cuda")]
+    LayerExit {
+        last: usize,
+        visits: usize,
+        media_reserved: Option<[usize; 2]>,
+    },
 }
 
 impl SetupMode {
@@ -148,7 +155,7 @@ impl SetupMode {
             #[cfg(feature = "cuda")]
             Self::Mtp { .. } => true,
             #[cfg(feature = "cuda")]
-            Self::Haru => false,
+            Self::Haru | Self::LayerExit { .. } => false,
         }
     }
 }
@@ -240,39 +247,58 @@ impl Engine {
     }
 
     #[cfg(feature = "cuda")]
-    pub fn load_multimodal_per_image(
+    pub fn load_layer_exit(
         dir: &Path,
         ordinal: usize,
         capacity: usize,
+        (last, calls): (usize, usize),
         settings: Settings,
-        input: &crate::media::vision_input::MultimodalInput<'_>,
+        input: Option<&crate::media::vision_input::MultimodalInput<'_>>,
     ) -> Result<Self> {
         let spec = crate::model_spec::ModelSpec::read(dir)?;
         ensure!(
             matches!(load_dispatch(spec.architecture)?, LoadDispatch::Qwen)
                 && spec.moe.is_none()
                 && spec.linear_format == crate::model_spec::LinearFormat::Bf16,
-            "media-aware dense placement requires a BF16 dense Qwen-family runtime"
+            "layer-exit dense placement requires a BF16 dense Qwen-family runtime"
         );
-        Self::check_media_architecture(spec.architecture)?;
-        let req = crate::backend::gpu::models::vision::LayerNormTower::per_image_request_bytes(
-            &spec, input, capacity,
-        )?;
-        let weights = crate::format::checkpoint::MappedCheckpoint::open(dir)?
-            .manifest(&spec, crate::format::checkpoint::LoadPolicy::VisionOnly)?
-            .resident_bytes;
-        let reserved = req
-            .checked_add(weights)
-            .and_then(|n| n.checked_add(1024 * 1024))
-            .context("per-image media setup reservation overflow")?;
+        ensure!(
+            capacity > 0 && last < spec.layers.len() && calls > 0,
+            "invalid layer exit ({last}, calls={calls}, capacity={capacity}) for {} layers",
+            spec.layers.len()
+        );
+        let chunk = capacity.min(1024);
+        let visits = calls
+            .checked_mul(capacity.div_ceil(chunk))
+            .context("layer-exit visit overflow")?;
+        let media_reserved = if let Some(input) = input
+            && !input.grids.is_empty()
+        {
+            Self::check_media_architecture(spec.architecture)?;
+            let req = crate::backend::gpu::models::vision::LayerNormTower::per_image_request_bytes(
+                &spec, input, capacity,
+            )?;
+            let weights = crate::format::checkpoint::MappedCheckpoint::open(dir)?
+                .manifest(&spec, crate::format::checkpoint::LoadPolicy::VisionOnly)?
+                .resident_bytes;
+            let reserved = req
+                .checked_add(weights)
+                .and_then(|n| n.checked_add(1024 * 1024))
+                .context("per-image media setup reservation overflow")?;
+            Some([reserved, reserved])
+        } else {
+            None
+        };
         Self::load_kind_for(
             dir,
             ordinal,
             capacity,
-            None,
+            Some(chunk),
             settings,
-            SetupMode::Media {
-                reserved_bytes: [reserved, reserved],
+            SetupMode::LayerExit {
+                last,
+                visits,
+                media_reserved,
             },
         )
     }
@@ -563,6 +589,7 @@ impl Engine {
         if self.qwen.is_some() {
             ensure!(
                 matches!(step.mask, crate::backend::Mask::Causal)
+                    && (step.head == Head::None || self.weights.norm.is_some())
                     && (step.head != Head::All
                         || self.model_spec.moe.is_some()
                         || self.model_spec.architecture == crate::model_spec::Architecture::Gemma4),

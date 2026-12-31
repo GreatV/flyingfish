@@ -141,7 +141,12 @@ pub(in crate::backend::gpu::engine) struct Runtime {
     pub(super) workspace_rows: u32,
     #[cfg(feature = "cuda")]
     pub(super) verify_rows: usize,
+    pub(in crate::backend::gpu::engine) layer_exit: Option<usize>,
+    #[cfg(feature = "cuda")]
+    pub(in crate::backend::gpu::engine) embed_source:
+        Option<(std::path::PathBuf, String, u64, [usize; 2])>,
 }
+
 pub(super) struct Layer {
     #[cfg(feature = "cuda")]
     pub(super) mixer_format: crate::model_spec::LinearFormat,
@@ -855,7 +860,7 @@ impl Runtime {
         arena: Option<CudaSlice<u8>>,
         scratch_buffer: CudaSlice<u8>,
         kv_scratch: Option<(CudaSlice<bf16>, CudaSlice<bf16>)>,
-        verification: (usize, bool),
+        (verification, layer_exit): ((usize, bool), Option<usize>),
     ) -> Result<Self> {
         let (verify_rows, invariant) = verification;
         let s = &engine.device.stream;
@@ -1147,7 +1152,14 @@ impl Runtime {
             usize,
             usize,
         )> = std::collections::BTreeSet::new();
-        for (i, layout) in engine.model_spec.layers.iter().enumerate() {
+        let active_layers = layer_exit.map_or(engine.model_spec.layers.len(), |last| last + 1);
+        for (i, layout) in engine
+            .model_spec
+            .layers
+            .iter()
+            .enumerate()
+            .take(active_layers)
+        {
             let plan =
                 LayerDequantPlan::from_model(&catalog.manifest, i as u32, &engine.model_spec)?;
             let prefix = plan.prefix.clone();
@@ -1489,6 +1501,9 @@ impl Runtime {
             workspace_rows: u32::try_from(rows)?,
             #[cfg(feature = "cuda")]
             verify_rows,
+            layer_exit,
+            #[cfg(feature = "cuda")]
+            embed_source: None,
         };
         #[cfg(feature = "rocm")]
         runtime.bind_linear_calls(engine, invariant)?;
@@ -1626,6 +1641,7 @@ impl Runtime {
             blas.prepare_fixed(rows, weight.shape[0], weight.shape[1])?;
         }
         if self.head.is_none()
+            && self.layer_exit.is_none()
             && self
                 .gemma
                 .as_ref()
