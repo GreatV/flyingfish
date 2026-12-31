@@ -1411,16 +1411,13 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
         println!("MAGI2_STREAMED shape={tag} peak={peak} reservation={keep} bit_eq=true");
         let slots = spec.moe.layers.len() * spec.moe.heads * spec.moe.experts;
         for (device, host) in [(0, slots / 2), (0, 0), (2, 2)] {
-            let mut split = ExpertPool::build(
-                &layers,
-                SupplyPlan {
-                    width: 2,
-                    device,
-                    host,
-                    depth: 2,
-                    ring: 4,
-                },
-            )?;
+            let mut split = model.supply(SupplyPlan {
+                width: 2,
+                device,
+                host,
+                depth: 2,
+                ring: 4,
+            })?;
             split.admitted = pool.admitted;
             split.layers = Rc::new(
                 (0..spec.layers)

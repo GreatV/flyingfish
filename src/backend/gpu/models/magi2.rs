@@ -29,7 +29,7 @@ use crate::backend::gpu::{
     LaunchConfig, PinnedHostSlice, PushKernelArg,
 };
 use crate::experts::catalogue::{ExpertCatalogue, ExpertGeometry};
-use crate::experts::disk::SpanReader;
+use crate::experts::disk::{AlignedBytes, SpanReader};
 use crate::format::checkpoint::MappedCheckpoint;
 use crate::format::checkpoint::TensorEntry;
 use crate::format::checkpoint::TensorManifest;
@@ -369,25 +369,34 @@ enum Placement {
     Disk,
 }
 
-struct HostLayer {
-    bytes: PinnedHostSlice<u8>,
+struct HostLayer<B = PinnedHostSlice<u8>> {
+    bytes: B,
     spans: Vec<(String, usize, usize)>,
 }
 
 type LayerFiles = Vec<(String, TensorEntry, Arc<SpanReader>)>;
 
-enum Home {
-    Device(Box<Weights>),
-    Pinned(HostLayer),
-    Disk(Arc<LayerFiles>),
+/// Registered before upload and unregistered after all uploads finish. Failed unregistration retains the allocation.
+struct Registered(ManuallyDrop<AlignedBytes>, Arc<cudarc::driver::CudaContext>);
+
+impl Drop for Registered {
+    fn drop(&mut self) {
+        let status = self.1.synchronize().and_then(|()| {
+            // SAFETY: all uploads have completed and the mapping is still owned.
+            unsafe { cudarc::driver::sys::cuMemHostUnregister(self.0.as_ptr() as *mut _).result() }
+        });
+        if status.is_ok() {
+            // SAFETY: only a successful unregister releases the mapping.
+            unsafe { ManuallyDrop::drop(&mut self.0) };
+        }
+        self.1.record_err(status);
+    }
 }
 
-fn table_named<'a>(tables: &'a [(String, Vec<u8>)], name: &str) -> Result<&'a [u8]> {
-    tables
-        .iter()
-        .find(|(n, _)| n == name)
-        .map(|(_, t)| t.as_slice())
-        .with_context(|| format!("no host table {name}"))
+enum Home {
+    Device(Box<Weights>),
+    Pinned(HostLayer<Registered>),
+    Disk(Arc<LayerFiles>),
 }
 
 /// Rows of one dense-MLP pass.
@@ -458,6 +467,7 @@ struct MoeWeights {
 }
 
 /// One MoE layer's `W_gate_up` and `W_down` in their shards.
+#[derive(Clone)]
 struct ExpertFiles {
     dir: PathBuf,
     planes: [TensorEntry; 2],
@@ -527,6 +537,7 @@ fn in_sets((start, len, modality): (usize, usize, usize), sets: usize) -> (usize
     (start, len, if sets == 1 { 0 } else { modality })
 }
 
+#[cfg(test)]
 fn f32s(bytes: &[u8]) -> Vec<f32> {
     bytes
         .as_chunks::<4>()
@@ -727,8 +738,8 @@ pub struct Velocity {
 pub struct Model {
     rt: Rc<Runtime>,
     dir: PathBuf,
-    manifest: TensorManifest,
-    checkpoint: MappedCheckpoint,
+    manifest: Arc<TensorManifest>,
+    checkpoint: Arc<MappedCheckpoint>,
     spec: Magi2Spec,
     time_channels: usize,
     /// `(weight [streams * hidden, in], bias [streams * hidden])` of video, audio, text.
