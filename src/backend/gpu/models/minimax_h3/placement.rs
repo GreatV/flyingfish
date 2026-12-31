@@ -246,6 +246,16 @@ fn pooled_device_budget(
     }
 }
 
+fn dense_host_budget(placement: Placement, free: usize, visits: usize) -> Result<usize> {
+    match placement {
+        Placement::Derived => DensePlacement::host_budget_for_visits(free, visits),
+        #[cfg(test)]
+        Placement::Streamed => Ok(free),
+        #[cfg(test)]
+        Placement::StreamedDisk => Ok(0),
+    }
+}
+
 /// Device budget and host budget for `layers`, then the `DensePlacement` those budgets produce.
 /// Reserves are already deducted from `budget`. Visit count 1 spends no host budget.
 /// `supply_workers` is the calibrated disk supply worker count; staging is charged for the
@@ -305,15 +315,7 @@ pub(super) fn plan_dense_layers(
             }
             0
         } else {
-            match placement {
-                Placement::Derived => {
-                    DensePlacement::host_budget_for_visits(spendable - reserved, visits)?
-                }
-                #[cfg(test)]
-                Placement::Streamed => spendable - reserved,
-                #[cfg(test)]
-                Placement::StreamedDisk => 0,
-            }
+            dense_host_budget(placement, spendable - reserved, visits)?
         };
         (host_bytes, Some(budget.host_remaining))
     } else {
@@ -1805,10 +1807,45 @@ pub(super) fn choose_single_image_dit(
     let min_streamed = 2usize
         .checked_mul(args.sizing.layers.iter().copied().max().unwrap_or(0))
         .context("one-shot image slot floor overflow")?;
+    let (l, s) = (&args.sizing.layers[..], &args.sizing.source_layers[..]);
+    let unified = budget.unified_pool;
+    let mapping_for = |p: &DensePlacement| {
+        if p.slot_bytes == 0 || unified {
+            return 0;
+        }
+        let pm = crate::generate::prefill::pinned_mapping_bytes;
+        let (mut disk, mut host) = (0, 0);
+        for ((sl, &h), &b) in p.slots.iter().zip(&p.host).zip(s) {
+            if h {
+                host += pm(1, b, 1, false);
+            } else if sl.is_some() {
+                disk += 1;
+            }
+        }
+        (host + pm(args.workers.min(disk), p.slot_bytes, 1, false)).next_multiple_of(page)
+    };
+    let mapping_min = if unified || all_resident <= min_streamed {
+        0
+    } else {
+        let probe = DensePlacement::with_allocations(l, l, Some(s), min_streamed, 0, 0, 2)?;
+        let n = args.workers.min(probe.slots.iter().flatten().count());
+        let res = pinned_host_reserve(n, probe.slot_bytes, args.sizing.largest)?;
+        let free = budget.spendable_pinned_host().saturating_sub(res);
+        let host = dense_host_budget(placement, free, visits)?;
+        mapping_for(&DensePlacement::with_allocations(
+            l,
+            l,
+            Some(s),
+            min_streamed,
+            host,
+            0,
+            2,
+        )?)
+    };
     let ffn_pending = args
         .owned
         .checked_add(sample_charged)
-        .and_then(|n| n.checked_add(all_resident.min(min_streamed)))
+        .and_then(|n| n.checked_add(all_resident.min(min_streamed.checked_add(mapping_min)?)))
         .context("one-shot image FFN pending overflow")?;
     let ffn = bind_ffn(budget, ffn_pending)?;
     let mut mapping = 0usize;
@@ -1816,33 +1853,9 @@ pub(super) fn choose_single_image_dit(
         let pending = sample_charged
             .checked_add(mapping)
             .context("one-shot image mapping overflow")?;
-        let layers = (
-            &args.sizing.layers[..],
-            &args.sizing.source_layers[..],
-            args.sizing.largest,
-            args.owned,
-            pending,
-        );
+        let layers = (l, s, args.sizing.largest, args.owned, pending);
         let (p, f) = plan_dense_layers(layers, placement, budget, 2, args.workers, visits)?;
-        let next = if p.slot_bytes == 0 || budget.unified_pool {
-            0
-        } else {
-            let pm = crate::generate::prefill::pinned_mapping_bytes;
-            let disk = p
-                .slots
-                .iter()
-                .zip(&p.host)
-                .filter(|(s, h)| s.is_some() && !**h)
-                .count();
-            let host: usize = p
-                .host
-                .iter()
-                .zip(&args.sizing.source_layers)
-                .filter(|&(&h, _)| h)
-                .map(|(_, &b)| pm(1, b, 1, false))
-                .sum();
-            (host + pm(args.workers.min(disk), p.slot_bytes, 1, false)).next_multiple_of(page)
-        };
+        let next = mapping_for(&p);
         if next <= mapping {
             break (p, f);
         }
@@ -2037,5 +2050,50 @@ fn cold_image_charges_pinned_mapping() -> Result<()> {
         uni.device_remaining,
         uni_rem - owned - p.resident_bytes - 2 * block - uni_host
     );
+
+    // Tight budget with real FfnPlan::price_image: big FFN misses by mapping_min -> picks small FFN;
+    // +1 B exact with host-capped mapping_min (24 host + 2 disk = 26 regs, not 50) keeps big FFN.
+    let (big_ws, small_ws) = (64usize << 20, 16usize << 20);
+    let choices = [
+        FfnPlan {
+            chunk: 4103,
+            storage: FfnStorage::FullAlias,
+            allocation: 0,
+            workspace: big_ws,
+            tensor_cost: 1.0,
+            launches: 1,
+        },
+        FfnPlan {
+            chunk: 2052,
+            storage: FfnStorage::FullAlias,
+            allocation: 0,
+            workspace: small_ws,
+            tensor_cost: 2.0,
+            launches: 2,
+        },
+    ];
+    let host_a4000 = 25_597_560_832usize;
+    let map_min = pinned_mapping_bytes(26, block, page, false);
+    assert_eq!(map_min, mapping);
+    for (delta, exp_chunk) in [(1usize, 2052usize), (0, 4103)] {
+        let dev = owned + 2 * block + big_ws + map_min - delta;
+        let mut b = H3Budget::from_measured(dev + device_reserve(total), total, page, host_a4000)?;
+        let (p, _, chosen, _) = choose_single_image_dit(
+            &mut b,
+            &args,
+            &mut |budget, later| {
+                let plan = FfnPlan::price_image(choices.to_vec(), budget, later, (1024, 0, 0))?;
+                Ok(BoundFfn {
+                    rows: 4103,
+                    plan,
+                    workspace_budget: plan.workspace,
+                })
+            },
+            (Placement::Derived, 6, 0),
+            || Ok((26.83e9, 0.04754)),
+        )?;
+        assert_eq!(chosen.plan.chunk, exp_chunk);
+        assert_eq!((p.resident_bytes, p.host_bytes), (0, 24 * block));
+    }
     Ok(())
 }
