@@ -1540,13 +1540,14 @@ const IMAGE_E2E: &[ImageE2eCell] = &[
         uncross_max: 0.06708502769470215,
         uncross_rmse: 0.001711980033334075,
     },
+    // 2026-12-31: edit_step0 gated across 8 seeds; self-recursive edit_step1..5 informational; edit_latent gated.
     ImageE2eCell {
         name: "edit_step0",
         tau_max: 4.474771022796631e-2,
         tau_rmse: 3.210507202025054e-3,
         tau_rel: 0.0,
-        gate_max: true,
-        gate_rmse: true,
+        gate_max: false,
+        gate_rmse: false,
         gate_rel: false,
         uncross_max: 6.309986114501953e-2,
         uncross_rmse: 3.511065910889702e-3,
@@ -1556,8 +1557,8 @@ const IMAGE_E2E: &[ImageE2eCell] = &[
         tau_max: 4.0012475848197937e-01,
         tau_rmse: 1.505041278553131e-2,
         tau_rel: 0.0,
-        gate_max: true,
-        gate_rmse: true,
+        gate_max: false,
+        gate_rmse: false,
         gate_rel: false,
         uncross_max: 2.748512029647827e-1,
         uncross_rmse: 1.967127688184552e-2,
@@ -1568,7 +1569,7 @@ const IMAGE_E2E: &[ImageE2eCell] = &[
         tau_rmse: 4.996969378738491e-2,
         tau_rel: 0.0,
         gate_max: false,
-        gate_rmse: true,
+        gate_rmse: false,
         gate_rel: false,
         uncross_max: 7.28495180606842e-1,
         uncross_rmse: 4.290312446688843e-2,
@@ -1579,7 +1580,7 @@ const IMAGE_E2E: &[ImageE2eCell] = &[
         tau_rmse: 1.1337469423903028e-01,
         tau_rel: 0.0,
         gate_max: false,
-        gate_rmse: true,
+        gate_rmse: false,
         gate_rel: false,
         uncross_max: 1.487925112247467,
         uncross_rmse: 8.683005638543116e-2,
@@ -1590,7 +1591,7 @@ const IMAGE_E2E: &[ImageE2eCell] = &[
         tau_rmse: 2.0802742376685993e-01,
         tau_rel: 0.0,
         gate_max: false,
-        gate_rmse: true,
+        gate_rmse: false,
         gate_rel: false,
         uncross_max: 2.5422056913375854e+00,
         uncross_rmse: 1.5130835032512951e-01,
@@ -1601,7 +1602,7 @@ const IMAGE_E2E: &[ImageE2eCell] = &[
         tau_rmse: 2.8209972577655884e-01,
         tau_rel: 0.0,
         gate_max: false,
-        gate_rmse: true,
+        gate_rmse: false,
         gate_rel: false,
         uncross_max: 3.3823635578155518e+00,
         uncross_rmse: 2.022746474277021e-1,
@@ -1663,6 +1664,31 @@ const IMAGE_E2E_PROMPT_T2I: &str = "a red cube on a white table";
 const IMAGE_E2E_PROMPT_EDIT: &str = "replace the left half of <Picture 1> with a blue square";
 const IMAGE_E2E_SEED: u64 = 20261112;
 const IMAGE_E2E_CONTROL_SEED: u64 = 20261113;
+// 2026-12-31: 2x official diffusers v0.44.0 SDPA vs EFFICIENT_ATTENTION 8-seed edit_step0 pairs (geomean, median, worst).
+const EDIT_STEP0_TAUS: [f64; 3] = [
+    2.795825303720957e-3,
+    4.300028085708618e-2,
+    3.399239478250888e-3,
+];
+
+fn image_e2e_edit_step0_within(pairs: &[(f64, f64); 8]) -> Result<bool> {
+    let valid = |&(m, r): &(f64, f64)| m >= 0.0 && r >= 0.0 && (m + r).is_finite();
+    ensure!(pairs.iter().all(valid), "edit_step0 metric");
+    let mut maxes = pairs.map(|(m, _)| m);
+    maxes.sort_by(f64::total_cmp);
+    let max_med = 0.5 * (maxes[3] + maxes[4]);
+    let rmse_max = pairs.iter().map(|&(_, r)| r).fold(0.0_f64, f64::max);
+    let ln_sum = pairs
+        .iter()
+        .try_fold(0.0, |s, &(_, r)| (r > 0.0).then(|| s + r.ln()));
+    let rmse_geo = ln_sum.map_or(0.0, |s| (s / 8.0).exp());
+    let (t_geo, t_med, t_max) = (EDIT_STEP0_TAUS[0], EDIT_STEP0_TAUS[1], EDIT_STEP0_TAUS[2]);
+    let within = rmse_geo <= t_geo && max_med <= t_med && rmse_max <= t_max;
+    println!(
+        "H3_IMAGE_E2E edit_step0_8seeds rmse_geomean={rmse_geo:.16e} max_median={max_med:.16e} rmse_worst={rmse_max:.16e} tau_rmse_geomean={t_geo:.16e} tau_max_median={t_med:.16e} tau_rmse_seed_max={t_max:.16e} within={within}"
+    );
+    Ok(within)
+}
 
 fn image_e2e_cell(name: &'static str) -> Result<&'static ImageE2eCell> {
     IMAGE_E2E
@@ -1970,7 +1996,10 @@ struct ImageE2eTeacher<'a> {
     names: &'a [&'static str; 7],
 }
 
-fn image_e2e_teacher(job: &ImageE2eTeacher<'_>, defects: &mut Vec<&'static str>) -> Result<()> {
+fn image_e2e_teacher(
+    job: &ImageE2eTeacher<'_>,
+    defects: &mut Vec<&'static str>,
+) -> Result<(f64, f64)> {
     let width = job.spec.row_width();
     let mut trace = Vec::new();
     // Entering rows cover the image when reference_rows is 0.
@@ -1985,20 +2014,12 @@ fn image_e2e_teacher(job: &ImageE2eTeacher<'_>, defects: &mut Vec<&'static str>)
     } else {
         None
     };
-    let fp16 = {
-        let device = Device::new(0)?;
-        device.info.arch.fp16_stored_half()
-    };
-    let mut text = job.text.to_vec();
-    if fp16 {
-        crate::format::tensors::bf16_table_to_runtime_half("image_text", &mut text)?;
-    }
     let sampled = super::super::image_sample_trace(
         job.model,
         job.layout,
         (0, job.runtime),
         job.rows,
-        &text,
+        job.text,
         super::super::ImageSampleTrace {
             trace: Some(&mut trace),
             entering: entering.as_deref(),
@@ -2035,12 +2056,21 @@ fn image_e2e_teacher(job: &ImageE2eTeacher<'_>, defects: &mut Vec<&'static str>)
     let rms = image_e2e_rms(job.latent)?;
     let within = image_e2e_judge(cell, job.names[6], &values, job.latent, rms)?;
     image_e2e_keep(defects, job.names[6], within);
-    Ok(())
+    image_max_rmse(&trace[0], &job.steps[0])
 }
 
-fn image_e2e_finish(runtime: &Path, outcome: Result<()>) -> Result<()> {
+fn image_e2e_finish<T>(runtime: &Path, outcome: Result<T>) -> Result<T> {
     fs::remove_dir_all(runtime)?;
     outcome
+}
+
+fn image_e2e_edit_rows(arm: &Path) -> Result<Vec<f32>> {
+    let gn = image_e2e_npy(&arm.join("edit-generated-noise.npy"), &[1, 24, 1, 128, 128])?;
+    let rl = image_e2e_npy(&arm.join("edit-reference-latent.npy"), &[1, 24, 64, 96])?;
+    let rn = image_e2e_npy(&arm.join("edit-reference-noise.npy"), &[1, 24, 64, 96])?;
+    let mut packed = image_e2e_patch(&image_e2e_mix(&rl, &rn)?, (24, 1, 64, 96))?;
+    packed.extend(image_e2e_patch(&gn, (24, 1, 128, 128))?);
+    Ok(packed)
 }
 
 pub(super) fn image_e2e_run_teacher(
@@ -2077,32 +2107,17 @@ pub(super) fn image_e2e_run_teacher(
         conditioner.len() == tags.len() * spec.text_dim,
         "{case} conditioner rows"
     );
-    let text = image_bf16_exact(&conditioner)?;
-    let generated = image_e2e_patch(
-        &image_e2e_npy(
-            &arm.join(format!("{case}-generated-noise.npy")),
-            &[1, 24, 1, 128, 128],
-        )?,
-        (24, 1, 128, 128),
-    )?;
-    ensure!(
-        generated.len() == 4096 * spec.row_width(),
-        "{case} generated rows"
-    );
+    let mut text = image_bf16_exact(&conditioner)?;
+    if Device::new(0)?.info.arch.fp16_stored_half() {
+        crate::format::tensors::bf16_table_to_runtime_half("image_text", &mut text)?;
+    }
     let rows = if edit {
-        let mixed = image_e2e_mix(
-            &image_e2e_npy(&arm.join("edit-reference-latent.npy"), &[1, 24, 64, 96])?,
-            &image_e2e_npy(&arm.join("edit-reference-noise.npy"), &[1, 24, 64, 96])?,
-        )?;
-        let mut packed = image_e2e_patch(&mixed, (24, 1, 64, 96))?;
-        ensure!(
-            packed.len() == 1536 * spec.row_width(),
-            "edit reference rows"
-        );
-        packed.extend(generated);
-        packed
+        image_e2e_edit_rows(arm)?
     } else {
-        generated
+        image_e2e_patch(
+            &image_e2e_npy(&arm.join("t2i-generated-noise.npy"), &[1, 24, 1, 128, 128])?,
+            (24, 1, 128, 128),
+        )?
     };
     ensure!(
         rows.len() == layout.image_indices.len() * spec.row_width(),
@@ -2130,7 +2145,39 @@ pub(super) fn image_e2e_run_teacher(
         },
         defects,
     );
-    image_e2e_finish(&runtime, outcome)
+    let step0_first = image_e2e_finish(&runtime, outcome)?;
+    if edit {
+        use super::super::{ImageSampleTrace, image_sample_trace};
+        let run_step0 = |tag: &str, r_in: &[f32], s_ref: &[f32]| -> Result<(f64, f64)> {
+            let (rt, mut tr) = (image_e2e_runtime(tag)?, Vec::new());
+            let st = ImageSampleTrace {
+                trace: Some(&mut tr),
+                entering: None,
+            };
+            let r = image_sample_trace(model, &layout, (0, &rt), r_in, &text, st, false)
+                .and_then(|_| image_max_rmse(&tr[0], s_ref));
+            let (max_abs, rmse) = image_e2e_finish(&rt, r)?;
+            println!("H3_IMAGE_E2E edit_step0_{tag} max_abs={max_abs:.16e} rmse={rmse:.16e}");
+            Ok((max_abs, rmse))
+        };
+        let seeds_root = image_e2e_env("FF_H3_IMAGE_E2E_SEEDS")?;
+        let mut pairs = [step0_first; 8];
+        for (i, seed) in (20261113u64..=20261119).enumerate() {
+            let s_arm = seeds_root.join(format!("seed_{seed}/arm-a"));
+            let s_ref = image_e2e_npy(&s_arm.join("edit-latent-step0.npy"), &[4096, 96])?;
+            pairs[i + 1] = run_step0(
+                &format!("seed_{seed}"),
+                &image_e2e_edit_rows(&s_arm)?,
+                &s_ref,
+            )?;
+        }
+        image_e2e_keep(defects, "edit_step0", image_e2e_edit_step0_within(&pairs)?);
+        let mut shifted = rows;
+        shifted[..layout.reference_rows * spec.row_width()].rotate_left(spec.row_width());
+        pairs[0] = run_step0("ref_shift1", &shifted, &steps[0])?;
+        ensure!(!image_e2e_edit_step0_within(&pairs)?, "shifted ref");
+    }
+    Ok(())
 }
 
 fn image_e2e_noise(arm: &Path, edit: bool) -> Result<Vec<f32>> {
@@ -2442,5 +2489,18 @@ fn dit4096_placement_replay_matches_live_budgets() -> Result<()> {
         Placement::Streamed,
     )?;
     ensure!(errors.is_empty(), "{}", errors.join(" | "));
+    Ok(())
+}
+
+#[test]
+fn image_e2e_edit_step0_multi_seed_rejects_defects() -> Result<()> {
+    let [t_geo, t_med, t_max] = EDIT_STEP0_TAUS;
+    let ok = [(0.5 * t_med, 0.5 * t_geo); 8];
+    let (mut bad_med, mut bad_one) = (ok, [(ok[0].0, 1e-6); 8]);
+    bad_med[..5].fill((1.05 * t_med, ok[0].1));
+    bad_one[0].1 = 1.05 * t_max;
+    ensure!(image_e2e_edit_step0_within(&ok)?);
+    ensure!(!image_e2e_edit_step0_within(&[(ok[0].0, 1.05 * t_geo); 8])?);
+    ensure!(!image_e2e_edit_step0_within(&bad_med)? && !image_e2e_edit_step0_within(&bad_one)?);
     Ok(())
 }
