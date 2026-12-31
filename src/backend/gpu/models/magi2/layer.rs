@@ -470,9 +470,13 @@ impl Layer {
                 .arg(&i32_of(k)?)
                 .arg(&self.moe.route_scale)
                 .launch(LaunchConfig {
-                    grid_dim: (u32::try_from(groups)?, 1, 1),
+                    grid_dim: (
+                        u32::try_from(rows.div_ceil(ROUTE_ROWS))?,
+                        u32::try_from(heads)?,
+                        1,
+                    ),
                     block_dim: (256, 1, 1),
-                    shared_mem_bytes: 0,
+                    shared_mem_bytes: u32::try_from(route_shared_bytes(EXPERT_WIDTH, experts))?,
                 })?;
         }
         let across = |n: usize| -> Result<LaunchConfig> {
