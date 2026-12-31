@@ -590,14 +590,20 @@ pub(super) fn qualification_plan_family(base_family: bool, role: usize) -> bool 
 pub(crate) enum FfnStorage {
     FullAlias,
     HalfAlias,
+    PaddedHalfAlias,
     Owned,
 }
 
 impl FfnStorage {
+    pub(super) fn gated_pitch(self, ffn: usize) -> usize {
+        ffn + 128 * usize::from(self == Self::PaddedHalfAlias)
+    }
+
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::FullAlias => "full_alias",
             Self::HalfAlias => "half_alias",
+            Self::PaddedHalfAlias => "padded_half_alias",
             Self::Owned => "owned",
         }
     }
@@ -962,7 +968,9 @@ impl FfnPlan {
     pub(super) fn retained_bytes(self, ffn: usize) -> Result<usize> {
         match self.storage {
             FfnStorage::FullAlias => Ok(0),
-            FfnStorage::HalfAlias => Self::gated_allocation(self.chunk, ffn),
+            FfnStorage::HalfAlias | FfnStorage::PaddedHalfAlias => {
+                Self::gated_allocation(self.chunk, self.storage.gated_pitch(ffn))
+            }
             FfnStorage::Owned => Self::allocation(self.chunk, ffn),
         }
     }

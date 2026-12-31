@@ -1,4 +1,5 @@
 use super::*;
+use crate::backend::gpu::contracts::Tensor;
 use crate::backend::gpu::contracts::TensorMut;
 use crate::backend::gpu::contracts::view;
 
@@ -645,6 +646,73 @@ fn row_invariant_swz_uses_rectangular_tiles() {
     );
 }
 
+fn check_pitched_ffn(blas: &Blas, weight: Tensor<bf16, 2>) -> Result<()> {
+    let rows = 4103;
+    let [output, input] = weight.shape.map(|v| v as usize);
+    ensure!(
+        blas.pad_ffn_input(output, input),
+        "pitched FFN not selected"
+    );
+    let s = &blas.stream;
+    let act = crate::backend::gpu::cubin::module(s.context(), "act")?;
+    let gu = s.clone_htod(&super::super::row_invariance_half(
+        0xb415,
+        rows * 2 * input,
+        false,
+    ))?;
+    let (ptr, _guard) = gu.device_ptr(s);
+    let run = |name, pitch: usize| -> Result<_> {
+        let gated = s.alloc_zeros::<bf16>(rows * pitch)?;
+        let x = view(&gated, s, 0, [rows as u32, input as u32], [pitch as u64, 1])?;
+        let cfg = crate::backend::gpu::ops::common::silu_mul_grid(rows, input, ptr, x.ptr)?;
+        unsafe {
+            s.launch_builder(&act.load_function(name)?)
+                .arg(&ptr)
+                .arg(&x.ptr)
+                .arg(&(rows as i32))
+                .arg(&(input as i32))
+                .arg(&3i32)
+                .launch(cfg)?;
+        }
+        let y = s.alloc_zeros::<bf16>(rows * output)?;
+        let mut out = TensorMut(view(
+            &y,
+            s,
+            0,
+            [rows as u32, output as u32],
+            [output as u64, 1],
+        )?);
+        blas.linear_row_family(weight, x, &mut out, 1.0, 0.0)?;
+        let values = s.clone_dtoh(&y)?;
+        if pitch != input {
+            let mut short = x;
+            short.span_bytes -= 1;
+            ensure!(
+                blas.linear_row_family(weight, short, &mut out, 1.0, 0.0)
+                    .is_err(),
+                "short pitched span accepted"
+            );
+            let mut wrong = x;
+            wrong.stride[0] = input as u64;
+            blas.linear_row_family(weight, wrong, &mut out, 1.0, 0.0)?;
+            ensure!(values != s.clone_dtoh(&y)?, "wrong pitch undetected");
+        }
+        Ok(values)
+    };
+    let a = run("silu_mul", input)?;
+    let b = run("silu_mul_pad128", input + 128)?;
+    ensure!(
+        a.iter()
+            .zip(&b)
+            .all(|(l, r)| l.is_finite() && l.to_bits() == r.to_bits()),
+        "pitched FFN differs"
+    );
+    eprintln!(
+        "FFN_PAD rows={rows} input={input} output={output} bit_equal=true short_rejected=true wrong_detected=true"
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "authorized HIP window; base FFN row-family row-offset and row-count invariance"]
 fn base_ffn_row_family_invariance_gpu() -> Result<()> {
@@ -734,6 +802,9 @@ fn base_ffn_row_family_invariance_gpu() -> Result<()> {
             [output as u32, input as u32],
             [input as u64, 1],
         )?;
+        if lower_wave && s.context().architecture() == "gfx1151" {
+            check_pitched_ffn(&blas, w_t)?;
+        }
         let xa_t = view(
             &xa_dev,
             s,
@@ -1261,6 +1332,7 @@ fn check_wmma_bias_and_beta_cpu(
                 [alpha, beta],
                 bias_ptr,
                 bias_mode,
+                None,
             )?;
         }
         let got = s.clone_dtoh(&y_dev)?;
