@@ -438,7 +438,7 @@ impl Model {
         )
     }
 
-    /// The dense prefix and the first routed attention run without consuming expert slots.
+    /// One L0 attention plus the dense prefix priced at the full L0 duration.
     pub(super) fn pause(&self, counts: [usize; 3], blocks: Blocks, width: usize) -> Result<f64> {
         let s = &self.rt.device.stream;
         let spec = &self.spec;
@@ -467,62 +467,74 @@ impl Model {
         #[cfg(test)]
         tests::check_probe_table(s, &table, dim)?;
         let mut work = Work::new(s, rows, spec.hidden, spec.streams, blocks, arena)?;
+        let layer = self.load(0, Placement::Device)?;
+        let w = layer.resident().context("probe weights missing")?;
         let mut ranges = Vec::new();
         let mut start = 0;
         for (m, len) in counts.into_iter().enumerate() {
             if len > 0 {
-                ranges.push((start, len, m));
+                ranges.push(in_sets((start, len, m), layer.sets));
             }
             start += len;
         }
-        let dense = (0..spec.layers).find(|i| !spec.moe.layers.contains(i));
-        let mut elapsed = 0.0;
+        let dense = spec.moe.layers[0] as f64;
         self.rt.prepare_faults(s)?;
-        for i in dense.into_iter().chain([spec.moe.layers[0]]) {
-            let layer = self.load(i, Placement::Device)?;
-            let w = layer.resident().context("probe weights missing")?;
-            let run = |state: &mut CudaSlice<bf16>, work: &mut Work| -> Result<()> {
-                if layer.experts.is_some() {
-                    let shared: Vec<_> = ranges.iter().map(|&r| in_sets(r, layer.sets)).collect();
-                    layer.attention_half(s, state, &table, (&shared, &[(0, rows)]), (w, work))
-                } else {
-                    layer.step(s, state, &table, (&ranges, &[(0, rows)]), None, (w, work))
-                }
-            };
-            run(&mut state, &mut work)?;
+        s.synchronize()?;
+        let now = std::time::Instant::now();
+        layer.attention_half(
+            s,
+            &mut state,
+            &table,
+            (&ranges, &[(0, rows)]),
+            (w, &mut work),
+        )?;
+        s.synchronize()?;
+        let attention = now.elapsed().as_secs_f64();
+        if let Mlp::Dense { gate_up, down } = &w.mlp {
+            layer.mlp_half(s, &mut state, &ranges, (gate_up, down), (w, &mut work))?;
             s.synchronize()?;
-            let now = std::time::Instant::now();
-            run(&mut state, &mut work)?;
-            s.synchronize()?;
-            elapsed += now.elapsed().as_secs_f64()
-                * if layer.experts.is_some() {
-                    1.0
-                } else {
-                    spec.moe.layers[0] as f64
-                };
         }
+        let elapsed = attention + dense * now.elapsed().as_secs_f64();
         self.rt.finish_faults(s, "MAGI-2 supply probe")?;
         Ok(elapsed)
     }
 
-    fn calibration(&self) -> Result<(usize, f64)> {
-        let mut samples = TensorManifest {
-            entries: Default::default(),
-            resident_bytes: 0,
-        };
-        for (name, e) in &self.manifest.entries {
-            if name.ends_with(".mlp.moe_mlp.W_gate_up") || name.ends_with(".mlp.moe_mlp.W_down") {
-                let mut sample = e.clone();
-                sample.load = true;
-                sample.bytes = sample.bytes.min(READ_SPAN_BYTES);
-                sample.data_offsets[1] = sample.data_offsets[0] + sample.bytes as u64;
-                samples.entries.insert(name.clone(), sample);
+    /// One measured pause per device, binary, model, precision and execution shape.
+    fn supply_pause(&self, rows: [usize; 3], blocks: Blocks, width: usize) -> Result<f64> {
+        use crate::backend::gpu::calibrate::{closure::write_cache, key};
+        let spec = &self.spec;
+        let id = key(&self.rt.device.ctx)?;
+        let signature = format!(
+            "{spec:?} {:?} {rows:?} {} {} {width} {}",
+            self.rt.half,
+            blocks.query,
+            blocks.cache_norm,
+            id.tag()
+        );
+        let slug = crate::generate::prefix_state::sha256(signature.as_bytes());
+        let runtime = self.rt.blas.runtime().context("missing MAGI-2 runtime")?;
+        let path = runtime.join(format!("magi2-pause-{slug}.json"));
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let (stored, seconds): (String, f64) = serde_json::from_slice(&bytes)
+                    .with_context(|| format!("parse {}", path.display()))?;
+                ensure!(
+                    stored == slug && seconds.is_finite() && seconds > 0.,
+                    "invalid supply pause {}",
+                    path.display()
+                );
+                return Ok(seconds);
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
         }
-        let rate = crate::backend::gpu::weights::disk_read::dense_supply_workers(
-            &self.dir, &samples, None,
-        )?;
-        Ok((rate.workers, rate.rate))
+        let seconds = self.pause(rows, blocks, width)?;
+        ensure!(
+            seconds.is_finite() && seconds > 0.,
+            "invalid MAGI-2 pause {seconds}"
+        );
+        write_cache(&path, &(slug, seconds))?;
+        Ok(seconds)
     }
 
     /// Placement and peak memory are fixed for the admitted modality row counts.
@@ -549,14 +561,21 @@ impl Model {
             .next_multiple_of(segment)
             + forward_bytes(spec, page, rows, 0, width, blocks)
             + pinned_mapping_bytes(3, batch + 2 * budget.alignment, page, unified);
-        let (workers, rate, pause) = if all_gpu <= gpu {
-            (1, 0., 0.)
+        let (workers, rate) = if all_gpu <= gpu {
+            (1, 0.)
         } else {
-            let (workers, rate) = self.calibration()?;
-            let pause = self
-                .pause(rows, blocks, width)
-                .context("MAGI-2 supply probe")?;
-            (workers, rate, pause)
+            let calibration = crate::backend::gpu::weights::disk_read::dense_supply_workers(
+                &self.dir,
+                &self.manifest,
+                self.rt.blas.runtime(),
+            )?;
+            (calibration.workers, calibration.rate)
+        };
+        let pause = if all_gpu <= gpu {
+            0.
+        } else {
+            self.supply_pause(rows, blocks, width)
+                .context("MAGI-2 supply probe")?
         };
         model::trim(&self.rt.device)?;
         let free = self.rt.device.ctx.mem_get_info()?.0;

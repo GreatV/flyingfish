@@ -191,7 +191,7 @@ fn leaf_drives_resolve_through_sysfs_mounts_and_overlays() -> Result<()> {
 }
 
 #[test]
-fn every_directory_keeps_its_own_reader_count() -> Result<()> {
+fn reader_count_tracks_disk_and_window_geometry() -> Result<()> {
     assert_eq!(pick_disk_workers(&[[1.0e9, 5.0e9, 8.0e9, 7.0e9]])?.0, 4);
     assert_eq!(pick_disk_workers(&[[1.0e9, 7.6e9, 8.0e9, 7.9e9]])?.0, 2);
     assert_eq!(pick_disk_workers(&[[6.0e9, 7.0e9, 8.0e9, 7.5e9]])?.0, 4);
@@ -200,91 +200,56 @@ fn every_directory_keeps_its_own_reader_count() -> Result<()> {
     assert!(pick_disk_workers(&[[0.0, 1.0e9, 1.0e9, 1.0e9]]).is_err());
     assert!(pick_disk_workers(&[[f64::NAN, 1.0e9, 1.0e9, 1.0e9]]).is_err());
     assert_eq!(READER_COUNTS, [1, 2, 4, 8]);
+    let key = |binary, dev, mount: &str, align, offset| {
+        Probe::signature(binary, &[(dev, mount.into(), align)], &[(0, offset, 65536)])
+    };
+    let id = key("A", 1, "ext4", 4096, 0)?;
+    assert_ne!(id, key("B", 1, "ext4", 4096, 0)?);
+    assert_ne!(id, key("A", 2, "ext4", 4096, 0)?);
+    assert_ne!(id, key("A", 1, "xfs", 4096, 0)?);
+    assert_ne!(id, key("A", 1, "ext4", 512, 0)?);
+    assert_ne!(id, key("A", 1, "ext4", 4096, 4096)?);
     let root = std::env::temp_dir().join(format!("ff-disk-calibration-{}", std::process::id()));
     let result = (|| -> Result<()> {
         let runtime = root.join("runtime");
         let mut calibrations = ReaderCalibrations::new();
         std::fs::create_dir_all(&runtime)?;
-        let empty = TensorManifest {
-            entries: BTreeMap::new(),
-            resident_bytes: 0,
-        };
-        // Two directories hold records at different counts.
-        let first = root.join("first");
-        let second = root.join("second");
-        std::fs::create_dir_all(&first)?;
-        std::fs::create_dir_all(&second)?;
-        plant_reader_calibration(&runtime, &first, [2.0; 4])?;
-        plant_reader_calibration(&runtime, &second, [0.5, 3.0e9, 3.0e9, 3.0e9])?;
-        let one = calibrations.get(&first, &empty, Some(&runtime))?;
-        ensure!(
-            one == ReaderCalibration {
-                probe_bytes: 83_886_080,
-                rate: 2.0,
-                workers: 1,
-                from_record: true
-            },
-            "the first directory's calibration is {one:?}"
-        );
-        let two = calibrations.get(&second, &empty, Some(&runtime))?;
-        ensure!(
-            two == ReaderCalibration {
-                probe_bytes: 83_886_080,
-                rate: 3.0e9,
-                workers: 2,
-                from_record: true
-            },
-            "the second directory's calibration is {two:?}"
-        );
-        // The third directory holds no record: its rate is measured on its shards and kept.
-        let third = root.join("third");
-        let kib = 1usize << 10;
-        std::fs::create_dir_all(&third)?;
-        std::fs::write(third.join("shard.bin"), vec![0u8; 128 * kib])?;
-        let entry = |offset: u64| test_entry("shard.bin", 64 * kib, true, 0, offset, None, "");
         let manifest = TensorManifest {
-            entries: [
-                ("t0".to_owned(), entry(0)),
-                ("t1".to_owned(), entry((64 * kib) as u64)),
-            ]
-            .into_iter()
-            .collect(),
+            entries: [(
+                "t".into(),
+                test_entry("shard.bin", 4096, true, 0, 0, None, ""),
+            )]
+            .into(),
             resident_bytes: 0,
         };
-        let measured = calibrations.get(&third, &manifest, Some(&runtime))?;
-        ensure!(
-            !measured.from_record
-                && measured.rate.is_finite()
-                && measured.rate > 0.0
-                && READER_COUNTS.contains(&measured.workers),
-            "the third directory's calibration is {measured:?}"
+        let [first, second, third] = ["first", "second", "third"].map(|name| root.join(name));
+        for (dir, bytes) in [(&first, 65536), (&second, 131072), (&third, 65536)] {
+            std::fs::create_dir(dir)?;
+            std::fs::write(dir.join("shard.bin"), vec![0u8; bytes])?;
+        }
+        plant_reader_calibration(&runtime, &first, [2.; 4])?;
+        plant_reader_calibration(&runtime, &second, [0.5, 3e9, 3e9, 3e9])?;
+        let one = calibrations.get(&first, &manifest, Some(&runtime))?;
+        let two = calibrations.get(&second, &manifest, Some(&runtime))?;
+        assert_eq!((one.workers, one.rate, one.probe_bytes), (1, 2., 8 * 65536));
+        assert_eq!(
+            (two.workers, two.rate, two.probe_bytes),
+            (2, 3e9, 8 * 131072)
         );
-        let key = directory_key(&third)?;
-        let record = runtime.join(format!(
-            "disk-read-workers-v{DISK_READ_SCHEMA}-{}.json",
-            key.slug
-        ));
-        ensure!(record.is_file(), "the measured calibration was not written");
-        ensure!(
-            std::fs::read_dir(&runtime)?.count() == 3,
-            "three directories left another number of records"
+        assert!(one.from_record && two.from_record);
+        assert_eq!(
+            ReaderCalibrations::new().get(&third, &manifest, Some(&runtime))?,
+            one
         );
-        // Without its shards and its record the third directory is served from the held calibrations.
+        std::fs::remove_file(stage::test_probe(&first)?.path(&runtime))?;
+        assert_eq!(calibrations.get(&third, &manifest, Some(&runtime))?, one);
+        let measured = ReaderCalibrations::new().get(&third, &manifest, Some(&runtime))?;
+        assert!(!measured.from_record && measured.rate > 0.);
+        assert!(stage::test_probe(&third)?.path(&runtime).is_file());
+        std::fs::write(third.join("shard.bin"), vec![0u8; 131072])?;
+        assert_eq!(calibrations.get(&third, &manifest, Some(&runtime))?, two);
         std::fs::remove_file(third.join("shard.bin"))?;
-        std::fs::remove_file(&record)?;
-        let again = calibrations.get(&third, &manifest, Some(&runtime))?;
-        ensure!(
-            again == measured,
-            "the third directory's calibration changed to {again:?}"
-        );
-        let fresh = ReaderCalibrations::new()
-            .get(&third, &manifest, Some(&runtime))
-            .unwrap_err()
-            .to_string();
-        ensure!(
-            fresh.contains("shard.bin"),
-            "a new process calibrated the third directory without its shards or record: {fresh}"
-        );
+        assert!(calibrations.get(&third, &manifest, Some(&runtime)).is_err());
         Ok(())
     })();
     std::fs::remove_dir_all(&root)?;
@@ -431,65 +396,15 @@ fn stage_probe_windows_are_aligned_and_every_prefix_is_spread() -> Result<()> {
     assert!(near(kept(Some((0.4, 0.8)), None), 0.4, 0.8));
     assert_eq!(kept(None, None), None);
 
-    // Probe sample selection: one request per reader across shards and size classes.
-    let (mib, kib) = (1usize << 20, 1usize << 10);
-    let manifest = |entries: &[(&str, &str, usize, bool)]| TensorManifest {
-        entries: entries
-            .iter()
-            .map(|&(name, shard, bytes, load)| {
-                (
-                    name.to_owned(),
-                    test_entry(shard, bytes, load, 0, 0, None, ""),
-                )
-            })
-            .collect(),
-        resident_bytes: 0,
-    };
-    let names = |m: &TensorManifest| -> Result<Vec<String>> {
-        Ok(super::disk_read_samples(m)?
-            .into_iter()
-            .map(|(n, _)| n.to_owned())
-            .collect())
-    };
-    assert_eq!(
-        names(&manifest(&[
-            ("a.0", "a", 10 * mib, true),
-            ("a.1", "a", 20 * mib, true),
-            ("a.2", "a", 30 * mib, true),
-            ("a.3", "a", 40 * mib, true),
-            ("a.4", "a", 50 * mib, true),
-            ("b.0", "b", 12 * mib, true),
-            ("b.1", "b", 22 * mib, true),
-            ("b.2", "b", 32 * mib, true),
-            ("b.3", "b", 42 * mib, true),
-            ("b.4", "b", 52 * mib, true),
-            ("huge", "a", 200 * mib, true),
-            ("large", "a", 70 * mib, true),
-            ("tiny", "a", mib, true),
-            ("skip", "a", 30 * mib, false),
-        ]))?,
-        ["a.4", "b.4", "a.3", "b.3", "a.2", "b.2", "a.1", "b.1"]
-    );
-    assert_eq!(
-        names(&manifest(&[
-            ("t0", "a", 10 * mib, true),
-            ("t1", "a", 20 * mib, true),
-            ("t2", "a", 30 * mib, true),
-        ]))?,
-        ["t2", "t1", "t0", "t2", "t1", "t0", "t2", "t1"]
-    );
-    assert_eq!(
-        names(&manifest(&[
-            ("l.0", "a", 70 * mib, true),
-            ("l.1", "a", 80 * mib, true),
-            ("s.0", "a", 512 * kib, true),
-            ("s.1", "a", 700 * kib, true),
-            ("s.2", "a", 900 * kib, true),
-            ("s.3", "a", mib, true),
-        ]))?,
-        ["l.1", "l.0", "s.3", "s.2", "s.1", "s.0", "l.1", "l.0"]
-    );
-    assert!(super::disk_read_samples(&manifest(&[("huge", "a", 200 * mib, true)])).is_err());
+    let root = crate::test_support::TempDir::new("disk-probe")?;
+    let files: Vec<_> = (0..8).map(|i| root.join(format!("{i}.bin"))).collect();
+    for file in &files {
+        std::fs::File::create(file)?.set_len(64 << 20)?;
+    }
+    let full = Probe::open(files.clone())?;
+    assert_eq!(full.bytes(), 8 * (32 << 20));
+    assert_ne!(Probe::open(files[..4].to_vec())?.key, full.key);
+    assert!(Probe::open([]).is_err());
     Ok(())
 }
 
@@ -738,7 +653,7 @@ fn the_calibration_probe_reads_every_sample_bytes() -> Result<()> {
             &[17 * kib + 3, 5 * kib],
             &[64 * kib + 7],
         ];
-        let mut entries = Vec::new();
+        let mut samples = Vec::new();
         let mut wanted = Vec::new();
         for (shard, lengths) in lengths.into_iter().enumerate() {
             let mut file = Vec::new();
@@ -746,33 +661,19 @@ fn the_calibration_probe_reads_every_sample_bytes() -> Result<()> {
                 let bytes: Vec<u8> = (0..len)
                     .map(|index| (index % 251) as u8 ^ (shard as u8 * 37 + tensor as u8))
                     .collect();
-                entries.push(test_entry(
-                    &format!("shard{shard}.bin"),
-                    len,
-                    true,
-                    (file.len() + 3) as u64,
-                    0,
-                    None,
-                    "",
-                ));
+                samples.push((shard, (file.len() + 3) as u64, len));
                 file.extend([0xab; 3]);
                 file.extend_from_slice(&bytes);
                 wanted.push(bytes);
             }
             std::fs::write(root.join(format!("shard{shard}.bin")), &file)?;
         }
-        let names: Vec<String> = (0..entries.len())
-            .map(|index| format!("t{index}"))
-            .collect();
-        let samples: Vec<(&str, &TensorEntry)> =
-            names.iter().map(String::as_str).zip(&entries).collect();
-        let mut readers = BTreeMap::new();
+        let mut readers = Vec::new();
         for shard in ["shard0.bin", "shard1.bin", "shard2.bin"] {
-            readers.insert(shard.to_owned(), SpanReader::open(&root.join(shard), true)?);
+            readers.push(SpanReader::open(&root.join(shard), true)?);
         }
         for workers in READER_COUNTS {
-            let mut buffers: Vec<Vec<u8>> =
-                entries.iter().map(|entry| vec![0u8; entry.bytes]).collect();
+            let mut buffers: Vec<_> = samples.iter().map(|w| vec![0u8; w.2]).collect();
             read_samples(&readers, &samples, &mut buffers, workers)?;
             ensure!(
                 buffers == wanted,
@@ -969,10 +870,7 @@ fn directory_inode_renumber_keeps_worker_and_stage_cache_hits() -> Result<()> {
         let whole = std::time::Duration::from_secs(60);
         let first_stage = stage_read(&dir, &manifest, &runtime, (2, 1), whole, (true, false))?;
         let key_before = directory_key(&dir)?;
-        let workers_record = runtime.join(format!(
-            "disk-read-workers-v{DISK_READ_SCHEMA}-{}.json",
-            key_before.slug
-        ));
+        let workers_record = stage::test_probe(&dir)?.path(&runtime);
         let stage_record = runtime.join(format!(
             "disk-read-stage-v{STAGE_READ_SCHEMA}-{}.json",
             key_before.slug
@@ -1052,7 +950,7 @@ fn directory_inode_renumber_keeps_worker_and_stage_cache_hits() -> Result<()> {
             "symlink did not canonicalize to the same directory key"
         );
 
-        // Renaming the directory to a new canonical path must miss and re-probe, and legacy
+        // A renamed directory keeps the worker rate but re-probes the stage. Legacy
         // schema files for the relocated dev/ino must be ignored without a fallback read.
         let relocated = root.join("relocated");
         std::fs::rename(&dir, &relocated)?;
@@ -1082,8 +980,8 @@ fn directory_inode_renumber_keeps_worker_and_stage_cache_hits() -> Result<()> {
         let reprobed_workers =
             ReaderCalibrations::new().get(&relocated, &manifest, Some(&runtime))?;
         ensure!(
-            !reprobed_workers.from_record && reprobed_workers.rate != 777.0,
-            "renamed path unexpectedly reused old worker cache: {reprobed_workers:?}"
+            reprobed_workers.from_record && reprobed_workers.rate == 777.0,
+            "renamed path missed worker cache: {reprobed_workers:?}"
         );
         let reprobed_stage = stage_read(
             &relocated,
@@ -1210,7 +1108,7 @@ fn mount_identity_distinguishes_same_canonical_path_and_binds_longest_prefix() -
             "octal-escaped space mount_point failed to match: {key_space:?}"
         );
 
-        // Tampered mount_identity stored at the directory's current record path must error loudly.
+        // A mismatched probe key at the expected record path is an error.
         let kib = 1usize << 10;
         std::fs::write(sub.join("shard.bin"), vec![1u8; 128 * kib])?;
         let manifest = TensorManifest {
@@ -1224,20 +1122,17 @@ fn mount_identity_distinguishes_same_canonical_path_and_binds_longest_prefix() -
         };
         let sub_key = directory_key(&sub)?;
         plant_reader_calibration(&runtime, &sub, [2.0; 4])?;
-        let workers_path = runtime.join(format!(
-            "disk-read-workers-v{DISK_READ_SCHEMA}-{}.json",
-            sub_key.slug
-        ));
+        let workers_path = stage::test_probe(&sub)?.path(&runtime);
         let mut workers_json: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&workers_path)?)?;
-        workers_json["mount_identity"] = serde_json::json!("other_mount_identity");
+        workers_json["key"] = serde_json::json!("other_mount_identity");
         std::fs::write(&workers_path, serde_json::to_vec(&workers_json)?)?;
         let workers_err = ReaderCalibrations::new()
             .get(&sub, &manifest, Some(&runtime))
             .unwrap_err()
             .to_string();
         ensure!(
-            workers_err.contains("directory mismatch"),
+            workers_err.contains("key mismatch"),
             "expected worker mount mismatch error, got: {workers_err}"
         );
 
@@ -1347,8 +1242,8 @@ fn non_utf8_directory_caches_workers_and_stage_losslessly() -> Result<()> {
 
         let sibling_cal = ReaderCalibrations::new().get(&sibling, &manifest, Some(&runtime))?;
         ensure!(
-            !sibling_cal.from_record,
-            "sibling non-utf8 directory unexpectedly hit record: {sibling_cal:?}"
+            sibling_cal == cached,
+            "sibling non-utf8 directory missed record: {sibling_cal:?}"
         );
 
         let canonical_parent = std::fs::canonicalize(&parent)?;
@@ -1374,21 +1269,18 @@ fn non_utf8_directory_caches_workers_and_stage_losslessly() -> Result<()> {
             "octal-escaped non-utf8 mount point failed to bind: {non_utf8_bind_key:?}"
         );
 
-        let workers_record = runtime.join(format!(
-            "disk-read-workers-v{DISK_READ_SCHEMA}-{}.json",
-            key.slug
-        ));
+        let workers_record = stage::test_probe(&dir)?.path(&runtime);
         let mut tampered_workers: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&workers_record)?)?;
-        tampered_workers["canonical_dir"] = serde_json::json!(sibling_key.canonical_dir);
+        tampered_workers["key"] = serde_json::json!(sibling_key.canonical_dir);
         std::fs::write(&workers_record, serde_json::to_vec(&tampered_workers)?)?;
         let mismatch_err = ReaderCalibrations::new()
             .get(&dir, &manifest, Some(&runtime))
             .unwrap_err()
             .to_string();
         ensure!(
-            mismatch_err.contains("directory mismatch"),
-            "expected byte-exact path mismatch error, got: {mismatch_err}"
+            mismatch_err.contains("key mismatch"),
+            "expected probe mismatch error, got: {mismatch_err}"
         );
 
         Ok(())
@@ -1575,7 +1467,13 @@ fn stage_read_layer_strata_requires_confirmation_merges_max_and_invalidates() ->
         std::fs::write(&record, serde_json::to_vec(&sentinel)?)?;
         // Changed byte ranges alone re-probe layers while keeping rate hit.
         let m1 = manifest_with(len as u64 - 4096 - 64);
+        plant_reader_calibration(&runtime, &dir, [777.; 4])?;
+        for manifest in [&m0, &m1] {
+            let cal = ReaderCalibrations::new().get(&dir, manifest, Some(&runtime))?;
+            assert!(cal.from_record && cal.rate == 777.);
+        }
         let (f1, c1) = stage_files(&dir, &m1)?;
+        assert_ne!(stage_layer_ranges(&m0, &f1)?, stage_layer_ranges(&m1, &f1)?);
         let expected_range_key = (stage_layer_ranges(&m1, &f1)?, c1);
         let range_miss = stage_read(&dir, &m1, &runtime, (2, 1), whole, (true, true))?;
         ensure!(

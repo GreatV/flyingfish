@@ -1,4 +1,4 @@
-//! The leaf drives behind a directory, the reader count a directory's shards take and the rate a
+//! The leaf drives behind a directory, the reader count per probe geometry and the rate a
 //! stage's shards read at, shared by every model that streams weights from disk.
 
 mod calibrate;
@@ -6,9 +6,8 @@ mod stage;
 
 #[cfg(test)]
 use self::calibrate::{
-    DISK_READ_ROUNDS, DISK_READ_SCHEMA, DiskReadWorkers, ReaderCalibrations, directory_key,
-    directory_key_with, disk_read_samples, mount_identity_for_dev_with, pick_disk_workers,
-    read_samples,
+    DISK_READ_ROUNDS, DISK_READ_SCHEMA, DiskReadWorkers, Probe, ReaderCalibrations, directory_key,
+    directory_key_with, mount_identity_for_dev_with, pick_disk_workers, read_samples,
 };
 pub(in crate::backend::gpu) use self::calibrate::{ReaderCalibration, dense_supply_workers};
 pub(crate) use self::stage::{STAGE_READ_LIMIT, stage_read};

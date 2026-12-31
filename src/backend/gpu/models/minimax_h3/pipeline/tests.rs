@@ -2350,12 +2350,12 @@ fn every_stage_is_probed_at_its_own_directorys_reader_count() -> Result<()> {
         std::fs::create_dir_all(&runtime)?;
         let kib = 1usize << 10;
         let directories = ["text", "transformer", "decoder"].map(|name| root.join(name));
-        for dir in &directories {
+        for (i, dir) in directories.iter().enumerate() {
             std::fs::create_dir_all(dir)?;
-            forget_reader_calibration(dir)?;
             // A direct read of a range held dirty waits for its write.
             let shard = dir.join("shard.bin");
-            std::fs::write(&shard, vec![0u8; 128 * kib])?;
+            std::fs::write(&shard, vec![0u8; (128 + i) * kib])?;
+            forget_reader_calibration(dir)?;
             std::fs::OpenOptions::new()
                 .write(true)
                 .open(&shard)?

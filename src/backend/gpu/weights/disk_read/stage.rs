@@ -1,7 +1,9 @@
 #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 use super::calibrate::{CALIBRATIONS, DirectoryKey};
 #[cfg(test)]
-use super::calibrate::{DISK_READ_ROUNDS, DISK_READ_SCHEMA, DiskReadWorkers, pick_disk_workers};
+use super::calibrate::{
+    DISK_READ_ROUNDS, DISK_READ_SCHEMA, DiskReadWorkers, Probe, pick_disk_workers,
+};
 use super::calibrate::{directory_key, median_rate};
 use crate::experts::disk::{AlignedBytes, SpanReader};
 use crate::format::checkpoint::TensorManifest;
@@ -826,27 +828,37 @@ pub(crate) fn plant_stage_bound(
     )
 }
 
-/// Writes the calibration of `dir`'s shard directory into `runtime` with `rates` at the reader
-/// counts of [`READER_COUNTS`], as an earlier setup kept it. Returns the count the rule picks.
+#[cfg(test)]
+pub(super) fn test_probe(dir: &Path) -> Result<Probe> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("safetensors" | "bin" | "gguf")
+        ) {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Probe::open(files)
+}
+
 #[cfg(test)]
 pub(crate) fn plant_reader_calibration(
     runtime: &Path,
     dir: &Path,
     rates: [f64; 4],
 ) -> Result<usize> {
-    let key = directory_key(dir)?;
+    let probe = test_probe(dir)?;
     let rounds = vec![rates; DISK_READ_ROUNDS];
     let (workers, rates) = pick_disk_workers(&rounds)?;
     std::fs::write(
-        runtime.join(format!(
-            "disk-read-workers-v{DISK_READ_SCHEMA}-{}.json",
-            key.slug
-        )),
+        probe.path(runtime),
         serde_json::to_vec(&DiskReadWorkers {
             schema: DISK_READ_SCHEMA,
-            canonical_dir: key.canonical_dir,
-            mount_identity: key.mount_identity,
-            probe_bytes: 83886080,
+            probe_bytes: probe.bytes(),
+            key: probe.key,
             rounds,
             rates,
             workers,
@@ -876,15 +888,13 @@ pub(crate) fn probed_counts(dir: &Path) -> Result<Vec<usize>> {
     }))
 }
 
-/// Forgets the calibration the process holds for `dir`'s directory: consecutive tests can share
-/// a directory path.
 #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(crate) fn forget_reader_calibration(dir: &Path) -> Result<()> {
-    let key = directory_key(dir)?;
+    let key = test_probe(dir)?.key;
     CALIBRATIONS
         .lock()
         .expect("reader calibrations")
-        .directories
+        .probes
         .remove(&key);
     Ok(())
 }
