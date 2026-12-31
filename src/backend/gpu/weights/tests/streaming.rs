@@ -1407,22 +1407,28 @@ fn dense_streaming_linear_two_addresses_gpu() -> Result<()> {
                 let columns: Vec<usize> = (0..rows).map(|r| (r * 17 + 13) % k).collect();
                 let one: Vec<bf16> = (0..rows * k)
                     .map(|i| {
-                        if i % k == columns[i / k] {
+                        bf16::from_bits(stored(if i % k == columns[i / k] {
                             bf16::ONE
                         } else {
                             bf16::ZERO
-                        }
+                        }))
                     })
                     .collect();
                 // Periods 37 and 13 over 251 share no factor with a projection row.
                 let dense_input: Vec<bf16> = (0..rows * k)
                     .map(|i| {
-                        bf16::from_f32((((i / k * 37 + i % k * 13) % 251) as f32 - 125.0) / 512.0)
+                        bf16::from_bits(stored(bf16::from_f32(
+                            (((i / k * 37 + i % k * 13) % 251) as f32 - 125.0) / 512.0,
+                        )))
                     })
                     .collect();
                 let one = stream.clone_htod(&one)?;
                 let dense_input = stream.clone_htod(&dense_input)?;
-                let mut device_copy = stream.clone_htod(&values[layer])?;
+                let copy_words: Vec<bf16> = values[layer]
+                    .iter()
+                    .map(|&v| bf16::from_bits(stored(v)))
+                    .collect();
+                let mut device_copy = stream.clone_htod(&copy_words)?;
                 let at_device = device_copy.device_ptr(stream).0;
                 let at_slot = begin(&mut dense, layer)?;
                 let column: Vec<u16> = (0..rows * n)
@@ -1455,7 +1461,7 @@ fn dense_streaming_linear_two_addresses_gpu() -> Result<()> {
                 // Control: one negated weight element at the device address changes its output and
                 // leaves the slot's output unchanged; written into the held slot it reproduces the change.
                 let element = columns[0];
-                let negated = (-values[layer][element]).to_bits();
+                let negated = stored(-values[layer][element]);
                 stream.memcpy_htod(
                     &[bf16::from_bits(negated)],
                     &mut device_copy.slice_mut(element..element + 1),

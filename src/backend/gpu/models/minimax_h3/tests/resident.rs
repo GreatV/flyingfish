@@ -312,8 +312,8 @@ fn sampled_budget_streams_a_derived_plan_within_its_pools() -> Result<()> {
     let gib = 1usize << 30;
     let layers = [gib; 256];
     let largest = 256 << 20;
-    let workers = 8;
     let budget = H3Budget::sample(&device)?;
+    let workers = (budget.spendable_pinned_host() / (gib + largest)).clamp(1, 8);
     let (plan, facts) = plan_dense_layers(
         (&layers, &layers, largest, 0, 0),
         Placement::Derived,
@@ -323,8 +323,8 @@ fn sampled_budget_streams_a_derived_plan_within_its_pools() -> Result<()> {
         4,
     )?;
     ensure!(
-        plan.slot_bytes > 0 && plan.resident_bytes < layers.len() * gib,
-        "256 GiB of layers did not stream"
+        plan.resident_bytes > 0 && plan.slot_bytes > 0 && plan.resident_bytes < layers.len() * gib,
+        "256 GiB of layers did not cover both resident and streamed sides"
     );
     let disk_layers = plan
         .slots

@@ -855,7 +855,7 @@ fn dense_loaded_disk_layer_ends_its_read_ahead_gpu() -> Result<()> {
         for entry in entries.values_mut() {
             entry.data_start = 8 + header.len() as u64;
         }
-        let expected: Vec<Vec<u8>> = (0..3)
+        let mut expected: Vec<Vec<u8>> = (0..3)
             .map(|layer| {
                 (0..per_layer / 2)
                     .flat_map(|i| {
@@ -871,6 +871,11 @@ fn dense_loaded_disk_layer_ends_its_read_ahead_gpu() -> Result<()> {
             file.write_all(bytes)?;
         }
         drop(file);
+        if device.info.arch.fp16_stored_half() {
+            for bytes in &mut expected {
+                crate::format::tensors::bf16_weight_to_fp16("expected", bytes, false)?;
+            }
+        }
         let manifest = TensorManifest {
             entries,
             resident_bytes: per_layer * 3,
