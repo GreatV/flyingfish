@@ -514,6 +514,98 @@ fn expert_ffn_t32_matches_the_16_row_kernel() -> Result<()> {
     Ok(())
 }
 
+/// `moe_route_heads_sigmoid_rows_f32` at the S720 router shape: the ids then the probabilities of
+/// rows 1, 15, 16, 17 and 115453 equal the SHA-256 digest the one-row-per-block kernel produced
+/// on the same inputs. Experts e and e + 128 share a gate row and a bias, so their keys tie
+/// exactly on every row; gate rows read one row up (`shift`) must change the outputs. On sm89 one
+/// S720 launch takes at most 80 ms (median of 21 launches).
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
+fn route_heads_rows_match_the_frozen_outputs() -> Result<()> {
+    use crate::backend::setup::DeviceArchitecture;
+    use sha2::{Digest, Sha256};
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    const S720: usize = 115_453;
+    const MS_BAR: f32 = 80.0;
+    const FROZEN: &str = "eaf330527f4287205062157a01afb0af79dd12ca35c84fe85ae9f7ed78d245d5";
+    let (heads, experts, width, top_k) = (16usize, 256usize, EXPERT_WIDTH, 8usize);
+    let device = crate::backend::gpu::Device::new(0)?;
+    let s = &device.stream;
+    let module = crate::backend::gpu::cubin::module(&device.ctx, "moe_route")?;
+    let function = module.load_function("moe_route_heads_sigmoid_rows_f32")?;
+    let mark = || s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT));
+    let launch = |input: &(CudaSlice<u16>, CudaSlice<f32>, CudaSlice<f32>),
+                  rows: usize,
+                  shift: usize|
+     -> Result<(CudaSlice<i32>, CudaSlice<f32>)> {
+        let mut ids = s.alloc_zeros::<i32>(rows * heads * top_k)?;
+        let mut probs = s.alloc_zeros::<f32>(rows * heads * top_k)?;
+        let config = LaunchConfig {
+            grid_dim: (rows.div_ceil(ROUTE_ROWS) as u32, heads as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: route_shared_bytes(width, experts) as u32,
+        };
+        unsafe {
+            s.launch_builder(&function)
+                .arg(&ptr(&input.0, s))
+                .arg(&(ptr(&input.1, s) + (shift * width * 4) as u64))
+                .arg(&ptr(&input.2, s))
+                .arg(&ptr_mut(&mut ids, s))
+                .arg(&ptr_mut(&mut probs, s))
+                .arg(&(rows as i32))
+                .arg(&(heads as i32))
+                .arg(&(experts as i32))
+                .arg(&(width as i32))
+                .arg(&(top_k as i32))
+                .arg(&5.16f32)
+                .launch(config)?;
+        }
+        Ok((ids, probs))
+    };
+    let read = |o: (CudaSlice<i32>, CudaSlice<f32>)| -> Result<_> {
+        Ok((s.clone_dtoh(&o.0)?, s.clone_dtoh(&o.1)?))
+    };
+    let noise = |i: usize, scale: f32| {
+        ((i.wrapping_mul(2_654_435_761) >> 7 & 65535) as f32 / 32768.0 - 1.0) * scale
+    };
+    let bits = |i: usize| bf16::from_f32(noise(i, 2.0)).to_bits();
+    let (mut bytes, mut ms) = (Vec::new(), Vec::new());
+    for rows in [1, ROUTE_ROWS - 1, ROUTE_ROWS, ROUTE_ROWS + 1, S720] {
+        let x: Vec<u16> = (0..rows * heads * width).map(bits).collect();
+        let hg: Vec<f32> = (0..128 * width).map(|i| noise(i, 0.04)).collect();
+        let hb: Vec<f32> = (0..128).map(|i| noise(i, 0.05)).collect();
+        let mut g = hg.repeat(heads * 2);
+        g.extend(std::iter::repeat_n(0.0, width));
+        let b = hb.repeat(heads * 2);
+        let input = (s.clone_htod(&x)?, s.clone_htod(&g)?, s.clone_htod(&b)?);
+        let output = read(launch(&input, rows, 0)?)?;
+        let shifted = read(launch(&input, rows, 1)?)?;
+        ensure!(shifted != output, "rows={rows}: shifted gate rows match");
+        bytes.extend(output.0.iter().flat_map(|v| v.to_ne_bytes()));
+        bytes.extend(output.1.iter().flat_map(|p| p.to_bits().to_ne_bytes()));
+        if rows == S720 {
+            for _ in 0..21 {
+                let begin = mark()?;
+                launch(&input, rows, 0)?;
+                let end = mark()?;
+                end.synchronize()?;
+                ms.push(begin.elapsed_ms(&end)?);
+            }
+            ms.sort_by(f32::total_cmp);
+        }
+    }
+    let (digest, median) = (format!("{:x}", Sha256::digest(&bytes)), ms[10]);
+    let sm89 = matches!(device.info.arch, DeviceArchitecture::Cuda(89));
+    let passed = digest == FROZEN && (!sm89 || median <= MS_BAR);
+    let status = if passed { "PASS" } else { "FAIL" };
+    println!("ROUTE_HEADS_ROWS digest={digest} frozen={FROZEN} median_ms={median} {status}");
+    ensure!(
+        passed,
+        "digest {digest} against {FROZEN}, median {median} ms"
+    );
+    Ok(())
+}
+
 /// Exact publisher-order CPU reference for one expert FFN slot (`x @ w_gate^T` and `x @ w_up^T`
 /// each rounded to 16-bit storage before clamped SwiGLU7, `h` rounded to 16-bit, `h @ w_down^T`
 /// rounded to 16-bit, then multiplied by F32 `prob`), tested against both `moe_head_expert_ffn`

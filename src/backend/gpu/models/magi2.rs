@@ -77,6 +77,14 @@ fn expert_shared_bytes() -> usize {
     (EXPERT_TILE * EXPERT_WIDTH + EXPERT_TILE * EXPERT_CHUNK) * 2 + 8 * 2 * 256 * 4
 }
 
+/// Rows of one head per `moe_route_heads_sigmoid_rows_f32` block.
+const ROUTE_ROWS: usize = 16;
+
+/// Dynamic shared bytes of `moe_route_heads_sigmoid_rows_f32`: the larger of its staged x and its keys and scores.
+fn route_shared_bytes(width: usize, experts: usize) -> usize {
+    ROUTE_ROWS * width.max(2 * (experts + 1)) * 4
+}
+
 /// Dimensions used to size a layer workspace.
 #[derive(Clone, Copy)]
 struct WorkShape {
@@ -607,7 +615,7 @@ impl Runtime {
             route: crate::backend::gpu::cubin::bind(
                 &route,
                 "moe_route",
-                "moe_route_heads_sigmoid_f32",
+                "moe_route_heads_sigmoid_rows_f32",
             )?,
             slot_counts: crate::backend::gpu::cubin::bind(
                 &route,

@@ -888,61 +888,76 @@ extern "C" __global__ void moe_route_topk_softmax_scale_f32(
 #define FF_SM75_BF16_ALIAS
 #include "../arch/sm75_f16.cuh"
 #endif
-// moe_route_heads_sigmoid_f32(x, gate, bias, ids, probs, rows, heads, experts, width, top_k, scale):
-//   x [rows, heads*width] 16-bit, gate [heads*experts, width] F32, bias [heads*experts] F32;
-//   one 256-thread block per (row, head); thread e < experts computes the F32 logit
-//   x[row, head] . gate[head*experts + e] and its sigmoid; top_k rounds take the largest
-//   sigmoid + bias (exact ties by lower expert id); ids [rows, heads, top_k] i32 in selection
-//   order; probs = the chosen sigmoid scores / max(sum, 1e-12) * scale, F32.
-extern "C" __global__ __launch_bounds__(256) void moe_route_heads_sigmoid_f32(
+// moe_route_heads_sigmoid_rows_f32(x, gate, bias, ids, probs, rows, heads, experts, width, top_k, scale):
+//   x [rows, heads*width] 16-bit, gate [heads*experts, width] F32, bias [heads*experts] F32.
+//   One 256-thread block routes 16 rows of one head: blockIdx.x counts 16-row groups of rows,
+//   blockIdx.y the heads. The block stages x[row, head] of its rows as F32; thread e < experts
+//   reads its gate row once and accumulates the 16 logits in ascending d with fmaf, then stores
+//   the F32 keys sigmoid(logit) + bias and the scores, both [16][experts + 1], over the staged
+//   x. Thread r < 16 takes top_k rounds over its row's keys for the largest key (exact ties by
+//   lower expert id); ids [rows, heads, top_k] i32 in selection order, probs = the chosen sigmoid
+//   scores / max(sum, 1e-12) * scale, F32. Rows past `rows` are zero rows and are not written.
+//   Dynamic shared memory: 16 * 4 * max(width, 2 * (experts + 1)) bytes, 32896 at width 512 and
+//   256 experts: one block resident on sm75, three on sm86/89/120. width is a multiple of 4.
+extern "C" __global__ __launch_bounds__(256) void moe_route_heads_sigmoid_rows_f32(
     const __nv_bfloat16* __restrict__ x, const float* __restrict__ gate,
     const float* __restrict__ bias, int* __restrict__ ids, float* __restrict__ probs,
     int rows, int heads, int experts, int width, int top_k, float scale) {
-  __shared__ float s_x[1024];
-  __shared__ float s_key[256];
-  __shared__ int s_pick[32];
-  __shared__ float s_score[32];
-  if (blockDim.x != 256 || experts < 1 || experts > 256 || width < 1 || width > 1024 ||
-      top_k < 1 || top_k > 32 || top_k > experts || !(scale > 0.0f)) {__trap(); return;}
-  const int row = blockIdx.x / heads;
-  const int head = blockIdx.x % heads;
-  if (row >= rows) return;
-  const int e = threadIdx.x;
-  for (int d = e; d < width; d += 256)
-    s_x[d] = __bfloat162float(x[((long long)row * heads + head) * width + d]);
-  __syncthreads();
-  float score = 0.0f;
-  float key = -INFINITY;
-  if (e < experts) {
-    const float* g = gate + ((long long)head * experts + e) * width;
-    float logit = 0.0f;
-    for (int d = 0; d < width; ++d) logit = fmaf(s_x[d], g[d], logit);
-    score = 1.0f / (1.0f + expf(-logit));
-    key = score + bias[head * experts + e];
+  constexpr int ROWS = 16;
+  extern __shared__ __align__(16) float shared[];
+  if (blockDim.x != 256 || experts < 1 || experts > 256 || width < 4 || width > 1024 ||
+      width % 4 || top_k < 1 || top_k > 32 || top_k > experts || !(scale > 0.0f)) {
+    __trap();
+    return;
   }
-  s_key[e] = key;
+  const int row0 = blockIdx.x * ROWS, head = blockIdx.y, e = threadIdx.x;
+  for (int i = e; i < ROWS * width; i += 256) {
+    const int r = i / width, d = i % width;
+    shared[i] = row0 + r < rows
+                    ? __bfloat162float(x[((long long)(row0 + r) * heads + head) * width + d])
+                    : 0.0f;
+  }
   __syncthreads();
-  for (int k = 0; k < top_k; ++k) {
-    if (e == 0) {
+  float logit[ROWS] = {};
+  if (e < experts) {
+    const float4* g = reinterpret_cast<const float4*>(gate + ((long long)head * experts + e) * width);
+    for (int d = 0; d < width; d += 4) {
+      const float4 w = g[d / 4];
+      for (int r = 0; r < ROWS; ++r) {
+        const float4 a = *reinterpret_cast<const float4*>(shared + r * width + d);
+        logit[r] = fmaf(a.w, w.w, fmaf(a.z, w.z, fmaf(a.y, w.y, fmaf(a.x, w.x, logit[r]))));
+      }
+    }
+  }
+  __syncthreads();
+  const int stride = experts + 1;
+  float* key = shared;
+  float* score = key + ROWS * stride;
+  if (e < experts) {
+    const float b = bias[(long long)head * experts + e];
+    for (int r = 0; r < ROWS; ++r) {
+      const float s = 1.0f / (1.0f + expf(-logit[r]));
+      score[r * stride + e] = s;
+      key[r * stride + e] = s + b;
+    }
+  }
+  __syncthreads();
+  if (e < ROWS && row0 + e < rows) {
+    float* key_row = key + e * stride;
+    const float* score_row = score + e * stride;
+    const long long base = ((long long)(row0 + e) * heads + head) * top_k;
+    for (int k = 0; k < top_k; ++k) {
       int best = 0;
       for (int i = 1; i < experts; ++i)
-        if (s_key[i] > s_key[best]) best = i;
-      s_pick[k] = best;
-      s_key[best] = -INFINITY;
+        if (key_row[i] > key_row[best]) best = i;
+      probs[base + k] = score_row[best];
+      ids[base + k] = best;
+      key_row[best] = -INFINITY;
     }
-    __syncthreads();
-    if (e == s_pick[k]) s_score[k] = score;
-    __syncthreads();
-  }
-  if (e == 0) {
     float sum = 0.0f;
-    for (int k = 0; k < top_k; ++k) sum += fabsf(s_score[k]);
+    for (int k = 0; k < top_k; ++k) sum += fabsf(probs[base + k]);
     const float denominator = fmaxf(sum, 1e-12f);
-    const long long base = ((long long)row * heads + head) * top_k;
-    for (int k = 0; k < top_k; ++k) {
-      ids[base + k] = s_pick[k];
-      probs[base + k] = s_score[k] / denominator * scale;
-    }
+    for (int k = 0; k < top_k; ++k) probs[base + k] = probs[base + k] / denominator * scale;
   }
 }
 
