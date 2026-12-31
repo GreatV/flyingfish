@@ -792,7 +792,8 @@ impl Arena {
             let base = unsafe { cudarc::driver::result::malloc_sync(bytes) }
                 .with_context(|| format!("MAGI-2 cuMemAlloc {bytes} bytes"))?;
             Ok(unsafe { s.upgrade_device_ptr(base, n) })
-        })?;
+        })?
+        .with_full_single_probability()?;
         let base = ptr(&f.lse, s);
         let flash = Rc::new(RefCell::new(Workspace(Some(f))));
         // SAFETY: the LSE and state prefix fits the live allocation.
