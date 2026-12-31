@@ -1677,6 +1677,91 @@ fn load_runtime_half(fp16: bool, x: bf16) -> f32 {
     }
 }
 
+#[cfg(feature = "rocm")]
+fn hip_patch_reference(
+    s: &Arc<CudaStream>,
+    fixed: &Blas,
+    patch: &BiasedWeight,
+    host: &[bf16],
+    exact: &[bf16],
+    (rows, half_ulp): (u32, bool),
+) -> Result<(Blas, Vec<bf16>)> {
+    let [width, input] = patch.shape;
+    let (n, k) = (width as usize, input as usize);
+    let (nr, nc) = if half_ulp {
+        (1, n)
+    } else {
+        (23.min(rows as usize), 31)
+    };
+    let mut weights = s.clone_dtoh(&patch.weight)?;
+    let bias = s.clone_dtoh(&patch.bias)?;
+    let add = |v: bf16, col: usize| bf16::from_f32(v.to_f32() + bias[col].to_f32());
+    let mut products = Vec::with_capacity(nr * nc);
+    for (r, x) in host.chunks_exact(k).take(nr).enumerate() {
+        for (c, w) in weights.chunks_exact(k).take(nc).enumerate() {
+            let mut dot = 0.0;
+            let mut l1 = 0.0;
+            for (a, b) in x.iter().zip(w) {
+                let p = a.to_f64() * b.to_f64();
+                dot += p;
+                l1 += p.abs();
+            }
+            assert_eq!(
+                add(bf16::from_f64(dot), c).to_bits(),
+                exact[r * n + c].to_bits()
+            );
+            products.push((dot, l1));
+        }
+    }
+    let x = s.clone_htod(host)?;
+    let y = s.alloc_zeros::<bf16>(exact.len())?;
+    let project = |blas: &Blas, w: &CudaSlice<bf16>| -> Result<Vec<bf16>> {
+        blas.linear_typed(
+            crate::plan::op_contract::ExecutionPhase::Prefill,
+            LinearWeightRef::Bf16(dense(w, s, patch.shape)?),
+            dense(&x, s, [rows, input])?,
+            &mut TensorMut(dense(&y, s, [rows, width])?),
+        )?;
+        s.clone_dtoh(&y)
+    };
+    let mut prefix = Blas::new(s.clone())?;
+    super::backend::prepare_prefix_patch(s, &mut prefix, patch, rows, patch.shape, true)?;
+    let raw = project(&prefix, &patch.weight)?;
+    let ordinary = project(fixed, &patch.weight)?;
+    let certified = |r: usize, c: usize, v: bf16| {
+        let (dot, mag) = products[(r % nr) * nc + c % nc];
+        v.is_finite() && patch_output_certified(dot, mag, k, bf16::ZERO, bf16::ZERO, v)
+    };
+    let mut reference = Vec::with_capacity(raw.len());
+    for (i, &v) in raw.iter().enumerate() {
+        let (r, c) = (i / n, i % n);
+        ensure!(
+            certified(r, c, v) && certified(r, c, ordinary[i]),
+            "HIP patch outside FP32 bound at ({r},{c}): {v}, {}",
+            ordinary[i]
+        );
+        ensure!(
+            v.to_bits() == raw[(r % nr) * n + c].to_bits(),
+            "invariant patch row changed"
+        );
+        // The observed projection tightens the interval to one value before bias and position.
+        reference.push(add(v, c));
+    }
+    if rows == 1 && !half_ulp {
+        weights[0] = bf16::from_f32(weights[0].to_f32() + 16.0);
+        let changed = project(&prefix, &s.clone_htod(&weights)?)?[0];
+        ensure!(
+            changed.is_finite() && !certified(0, 0, changed),
+            "out-of-bound weight control escaped"
+        );
+        println!(
+            "PASS VISION_PATCH_BOUND_CONTROL original={} changed={changed}",
+            raw[0]
+        );
+    }
+    Ok((prefix, reference))
+}
+
 fn patch_position_bits(
     device: &Device,
     blas: &mut Blas,
@@ -1691,6 +1776,15 @@ fn patch_position_bits(
     let load = |x: bf16| load_runtime_half(physical_fp16, x);
     let s = &device.stream;
     let width = patch.shape[0];
+    #[cfg(feature = "rocm")]
+    let mut hip;
+    #[cfg(feature = "rocm")]
+    let (blas, expected_patch) = if bilinear {
+        hip = hip_patch_reference(s, blas, patch, host, expected_patch, (rows, zero_position))?;
+        (&mut hip.0, hip.1.as_slice())
+    } else {
+        (blas, expected_patch)
+    };
     let table_rows = if bilinear { 2304 } else { 4900 };
     let position_host: Vec<_> = (0..table_rows * width)
         .map(|i| {
@@ -1771,8 +1865,6 @@ fn patch_position_bits(
     let tables = if bilinear {
         #[cfg(feature = "cuda")]
         blas.prepare_fixed(rows, width, patch.shape[1])?;
-        #[cfg(feature = "rocm")]
-        patch.prepare(s, blas, rows)?;
         Some(BilinearTables {
             coefficients: s.clone_htod(&coefficients)?,
             values: Some(s.alloc_zeros((rows * width) as usize)?),

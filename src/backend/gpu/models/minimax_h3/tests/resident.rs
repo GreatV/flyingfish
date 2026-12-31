@@ -1186,6 +1186,7 @@ fn resident_image_group_matches_serial() -> Result<()> {
     let (visits, reads, uploaded) = serial.conditioner_counts()?;
     println!("H3_IMAGE_SERIAL visits={visits} reads={reads} uploaded={uploaded}");
     ensure!(visits == 3, "serial control visits={visits}");
+    let unified = serial.unified_pool()?;
     drop(serial);
     ensure!(
         expected[0].1 != expected[1].1
@@ -1195,12 +1196,13 @@ fn resident_image_group_matches_serial() -> Result<()> {
     );
     let items = requests();
     let refs = items.each_ref();
-    for independent in [false, true] {
+    let modes: &[bool] = if unified { &[false] } else { &[false, true] };
+    for &force_independent in modes {
         let workload = requests()
             .into_iter()
             .chain(requests().into_iter().step_by(2))
             .map(|r| Ok((r, PathBuf::new())));
-        let mut session = ImageSession::open_for(&model, &options, workload, 3, independent)?;
+        let mut session = ImageSession::open_for(&model, &options, workload, 3, force_independent)?;
         let mut completed = 0;
         session.render_group(&refs, |index, image, tap| {
             let (reference, text) = &expected[index];
@@ -1224,7 +1226,7 @@ fn resident_image_group_matches_serial() -> Result<()> {
             Ok(())
         })?;
         ensure!(completed == 3, "missing grouped outputs");
-        session.check_group(independent, 2)?;
+        session.check_group(force_independent, 2)?;
         let mut written = 0;
         let error = session
             .render_group(&[refs[0], refs[2]], |index, _, _| {
@@ -1239,7 +1241,8 @@ fn resident_image_group_matches_serial() -> Result<()> {
                 && format!("{error:#}").contains("group request 2"),
             "group interruption: {error:#}"
         );
-        session.check_group(independent, 2)?;
+        session.check_group(force_independent, 2)?;
+        let independent = unified || force_independent;
         println!(
             "H3_IMAGE_GROUP PASS independent={independent} requests={completed} tap_diff=0 latent_diff=0 rgb_diff=0 interrupted_after={written}"
         );
