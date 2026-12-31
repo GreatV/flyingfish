@@ -1289,6 +1289,16 @@ fn smaps_vma_fields(addr: usize) -> Result<(usize, String)> {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn only_a_kernel_without_huge_pages_keeps_ordinary_pages() {
+    let error = std::io::Error::from_raw_os_error;
+    assert!(kernel_lacks_huge_pages(&error(libc::EINVAL)));
+    for code in [libc::ENOMEM, libc::EAGAIN, libc::EBADF, libc::EPERM] {
+        assert!(!kernel_lacks_huge_pages(&error(code)));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn aligned_bytes_new_huge_is_2m_aligned() -> Result<()> {
     #[cfg(feature = "cuda")]
     {
@@ -1320,7 +1330,8 @@ fn aligned_bytes_new_huge_is_2m_aligned() -> Result<()> {
     );
     let (_, vm_flags) = smaps_vma_fields(addr)?;
     assert!(
-        vm_flags.split_whitespace().any(|flag| flag == "hg"),
+        !Path::new("/sys/kernel/mm/transparent_hugepage").exists()
+            || vm_flags.split_whitespace().any(|flag| flag == "hg"),
         "MADV_HUGEPAGE flag `hg` missing from VmFlags: {vm_flags:?}"
     );
     Ok(())

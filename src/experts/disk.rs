@@ -26,6 +26,13 @@ thread_local! {
 #[cfg(all(target_os = "linux", any(feature = "cuda", test)))]
 const HUGE_PAGE_BYTES: usize = 2 << 20;
 
+/// `madvise(MADV_HUGEPAGE)` on an aligned anonymous mapping returns `EINVAL` only on a kernel built
+/// without `CONFIG_TRANSPARENT_HUGEPAGE`.
+#[cfg(all(target_os = "linux", any(feature = "cuda", test)))]
+fn kernel_lacks_huge_pages(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EINVAL)
+}
+
 enum AlignedBacking {
     Heap(Layout),
     #[cfg(all(target_os = "linux", any(feature = "cuda", test)))]
@@ -147,10 +154,18 @@ impl AlignedBytes {
         } != 0
         {
             let err = std::io::Error::last_os_error();
-            unsafe {
-                libc::munmap(aligned_addr as *mut libc::c_void, mapped_len);
+            if !kernel_lacks_huge_pages(&err) {
+                unsafe {
+                    libc::munmap(aligned_addr as *mut libc::c_void, mapped_len);
+                }
+                bail!("madvise(MADV_HUGEPAGE) on {mapped_len} B buffer: {err}");
             }
-            bail!("madvise(MADV_HUGEPAGE) on {mapped_len} B buffer: {err}");
+            static REPORT: std::sync::Once = std::sync::Once::new();
+            REPORT.call_once(|| {
+                eprintln!(
+                    "this kernel rejects MADV_HUGEPAGE (EINVAL): read buffers use ordinary pages"
+                );
+            });
         }
         #[cfg(test)]
         tests::ALIGNED_ALLOCATIONS.with(|count| count.set(count.get() + 1));
