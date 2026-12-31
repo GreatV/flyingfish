@@ -547,6 +547,10 @@ impl ImageSession {
         self.text.conditioner.swap_deepstack = true;
     }
 
+    pub(in crate::backend::gpu::models::minimax_h3) fn unified_pool(&self) -> Result<bool> {
+        self.d.unified_pool()
+    }
+
     pub(in crate::backend::gpu::models::minimax_h3) fn check_group(
         &self,
         independent: bool,
@@ -567,6 +571,8 @@ impl ImageSession {
             "expected {computations} distinct prompts, got {}",
             c.computations
         );
+        let unified = self.unified_pool()?;
+        let independent = unified || independent;
         ensure!(
             self.shared.is_none() == independent,
             "image upload mode not exercised"
@@ -584,13 +590,34 @@ impl ImageSession {
             .zip(&dense.plan.host)
             .filter(|(slot, host)| slot.is_some() && !**host)
             .count();
-        let uploaded = dense.plan.host_bytes + dense.plan.disk_bytes;
+        let (ordinary, uploaded) = if unified {
+            ensure!(
+                dense.plan.host_bytes == 0 && !dense.plan.host.contains(&true),
+                "unified conditioner retained a host tier"
+            );
+            let streamed = dense
+                .plan
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, slot)| slot.is_some().then_some(i));
+            ensure!(
+                dense.in_place_layers().into_iter().eq(streamed),
+                "in-place conditioner layers differ from disk layers"
+            );
+            (TEXT_ENCODER_LAYER - disk, 0)
+        } else {
+            (
+                TEXT_ENCODER_LAYER,
+                dense.plan.host_bytes + dense.plan.disk_bytes,
+            )
+        };
         ensure!(
             disk > 0 && reads == disk as u64 && ready == 0,
             "unexpected supply reads {reads}, expected {disk}, ready={ready}"
         );
         ensure!(
-            dense.begins == TEXT_ENCODER_LAYER
+            dense.begins == ordinary
                 && dense.ends == dense.begins
                 && dense.uploaded_bytes == uploaded,
             "conditioner begins={} ends={} uploaded={} expected={uploaded}",
