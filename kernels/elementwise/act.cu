@@ -376,7 +376,7 @@ __device__ __forceinline__ __nv_bfloat16 silu_mul_elem(
     }
 }
 
-template <int EPT>
+template <int EPT, int PAD = 0>
 __device__ __forceinline__ void silu_mul_body(const __nv_bfloat16* gu, __nv_bfloat16* y,
                                               int rows, int dim, int mode) {
     using V = typename SiluVec<EPT>::T;
@@ -408,7 +408,7 @@ __device__ __forceinline__ void silu_mul_body(const __nv_bfloat16* gu, __nv_bflo
         for (int j = 0; j < EPT; ++j) {
             yp[j] = silu_mul_elem(gp[j], up[j], mode);
         }
-        reinterpret_cast<V*>(y)[vec] = yv;
+        reinterpret_cast<V*>(y)[vec + row * (PAD >> SHIFT)] = yv;
     }
 }
 
@@ -416,6 +416,13 @@ extern "C" __global__ void silu_mul(const __nv_bfloat16* gu, __nv_bfloat16* y,
                                    int rows, int dim, int mode) {
     silu_mul_body<8>(gu, y, rows, dim, mode);
 }
+
+#ifdef __HIP__
+extern "C" __global__ void silu_mul_pad128(const __nv_bfloat16* gu, __nv_bfloat16* y,
+                                          int rows, int dim, int mode) {
+    silu_mul_body<8, 128>(gu, y, rows, dim, mode);
+}
+#endif
 
 extern "C" __global__ void silu_mul_v1(const __nv_bfloat16* gu, __nv_bfloat16* y,
                                       int rows, int dim, int mode) {

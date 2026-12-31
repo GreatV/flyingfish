@@ -403,7 +403,7 @@ template <int WM, int WN, int TW_OUT, int TW_ROW, int BK = 32, int PAD = 0, bool
 __device__ __forceinline__ void gemm_row_invariant_tiled(
     const bf16* __restrict__ W, const bf16* __restrict__ X, bf16* __restrict__ Y,
     int rows, int out_features, int in_features, float alpha, float beta,
-    const bf16* __restrict__ bias, int bias_mode, int swz) {
+    const bf16* __restrict__ bias, int bias_mode, int swz, int ldw, int ldx) {
     constexpr int BOUT = WM * TW_OUT * 16;
     constexpr int BROW = WN * TW_ROW * 16;
     constexpr int THREADS = WM * WN * 32;
@@ -527,7 +527,7 @@ __device__ __forceinline__ void gemm_row_invariant_tiled(
             const int c8 = v - r * C8;
             const int o = out_base + r;
             w_ptrs[i] = (full_w || o < out_features)
-                ? reinterpret_cast<const uint4*>(w_u16 + (size_t)o * in_features + c8 * 8)
+                ? reinterpret_cast<const uint4*>(w_u16 + (size_t)o * ldw + c8 * 8)
                 : nullptr;
         }
 #pragma unroll
@@ -537,7 +537,7 @@ __device__ __forceinline__ void gemm_row_invariant_tiled(
             const int c8 = v - r * C8;
             const int xr = row_base + r;
             x_ptrs[i] = (full_x || xr < rows)
-                ? reinterpret_cast<const uint4*>(x_u16 + (size_t)xr * in_features + c8 * 8)
+                ? reinterpret_cast<const uint4*>(x_u16 + (size_t)xr * ldx + c8 * 8)
                 : nullptr;
         }
         if (full_tile) {
@@ -607,7 +607,7 @@ __device__ __forceinline__ void gemm_row_invariant_tiled(
                 const int k = k0 + c;
                 const int col = (PAD == 0) ? (hip_row_inv_swz<C8>(r, c >> 3) * 8 + (c & 7)) : c;
                 ws[0][r * STRIDE + col] = (o < out_features && k < in_features)
-                    ? w_u16[(size_t)o * in_features + k] : 0;
+                    ? w_u16[(size_t)o * ldw + k] : 0;
             }
             for (int cell = tid; cell < BROW * BK; cell += THREADS) {
                 const int r = cell / BK;
@@ -616,7 +616,7 @@ __device__ __forceinline__ void gemm_row_invariant_tiled(
                 const int k = k0 + c;
                 const int col = (PAD == 0) ? (hip_row_inv_swz<C8>(r, c >> 3) * 8 + (c & 7)) : c;
                 xs[0][r * STRIDE + col] = (xr < rows && k < in_features)
-                    ? x_u16[(size_t)xr * in_features + k] : 0;
+                    ? x_u16[(size_t)xr * ldx + k] : 0;
             }
             __syncthreads();
             compute_slice(ws[0], xs[0]);
@@ -652,7 +652,7 @@ extern "C" __global__ __launch_bounds__(128) void gemm_bf16_row_invariant(
     int rows, int out_features, int in_features, float alpha, float beta,
     const bf16* __restrict__ bias, int bias_mode, int swz) {
     gemm_row_invariant_tiled<2, 2, 2, 2>(
-        W, X, Y, rows, out_features, in_features, alpha, beta, bias, bias_mode, swz);
+        W, X, Y, rows, out_features, in_features, alpha, beta, bias, bias_mode, swz, in_features, in_features);
 }
 
 extern "C" __global__ __launch_bounds__(256) void gemm_bf16_row_invariant_128(
@@ -660,7 +660,7 @@ extern "C" __global__ __launch_bounds__(256) void gemm_bf16_row_invariant_128(
     int rows, int out_features, int in_features, float alpha, float beta,
     const bf16* __restrict__ bias, int bias_mode, int swz) {
     gemm_row_invariant_tiled<4, 2, 2, 4, 32>(
-        W, X, Y, rows, out_features, in_features, alpha, beta, bias, bias_mode, swz);
+        W, X, Y, rows, out_features, in_features, alpha, beta, bias, bias_mode, swz, in_features, in_features);
 }
 
 extern "C" __global__ __launch_bounds__(128) void gemm_bf16_row_invariant_64_bk64(
@@ -668,7 +668,7 @@ extern "C" __global__ __launch_bounds__(128) void gemm_bf16_row_invariant_64_bk6
     int rows, int out_features, int in_features, float alpha, float beta,
     const bf16* __restrict__ bias, int bias_mode, int swz) {
     gemm_row_invariant_tiled<2, 2, 2, 2, 64>(
-        W, X, Y, rows, out_features, in_features, alpha, beta, bias, bias_mode, swz);
+        W, X, Y, rows, out_features, in_features, alpha, beta, bias, bias_mode, swz, in_features, in_features);
 }
 
 extern "C" __global__ __launch_bounds__(128) void gemm_bf16_row_invariant_64x128_bk64_pad(
@@ -676,7 +676,7 @@ extern "C" __global__ __launch_bounds__(128) void gemm_bf16_row_invariant_64x128
     int rows, int out_features, int in_features, float alpha, float beta,
     const bf16* __restrict__ bias, int bias_mode, int swz) {
     gemm_row_invariant_tiled<2, 2, 2, 4, 64, 8, false>(
-        W, X, Y, rows, out_features, in_features, alpha, beta, bias, bias_mode, swz);
+        W, X, Y, rows, out_features, in_features, alpha, beta, bias, bias_mode, swz, in_features, in_features);
 }
 
 extern "C" __global__ __launch_bounds__(256) void gemm_bf16_row_invariant_128x64_bk64_pad(
@@ -684,9 +684,16 @@ extern "C" __global__ __launch_bounds__(256) void gemm_bf16_row_invariant_128x64
     int rows, int out_features, int in_features, float alpha, float beta,
     const bf16* __restrict__ bias, int bias_mode, int swz) {
     gemm_row_invariant_tiled<4, 2, 2, 2, 64, 8>(
-        W, X, Y, rows, out_features, in_features, alpha, beta, bias, bias_mode, swz);
+        W, X, Y, rows, out_features, in_features, alpha, beta, bias, bias_mode, swz, in_features, in_features);
 }
 
+extern "C" __global__ __launch_bounds__(256) void gemm_bf16_row_invariant_pitched(
+    const bf16* __restrict__ W, const bf16* __restrict__ X, bf16* __restrict__ Y,
+    int rows, int out_features, int in_features, float alpha, float beta,
+    const bf16* __restrict__ bias, int bias_mode, int swz, int ldw, int ldx) {
+    gemm_row_invariant_tiled<4, 2, 2, 2, 64, 8>(
+        W, X, Y, rows, out_features, in_features, alpha, beta, bias, bias_mode, swz, ldw, ldx);
+}
 
 #else
 // Skinny GEMM on bf16 tensor cores: M activation rows share one streaming weight read.

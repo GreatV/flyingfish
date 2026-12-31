@@ -415,6 +415,7 @@ pub struct Blas {
     row_invariant_64_bk64: Option<CudaFunction>,
     row_invariant_64x128_bk64_pad: Option<CudaFunction>,
     row_invariant_128x64_bk64_pad: Option<CudaFunction>,
+    row_invariant_pitched: Option<CudaFunction>,
     bias_add: Option<CudaFunction>,
     rounded_output: RefCell<Option<CudaSlice<f32>>>,
     fp8: Option<crate::backend::gpu::ops::linear::Fp8Ops>,
@@ -464,6 +465,7 @@ impl Blas {
             row_invariant_64_bk64,
             row_invariant_64x128_bk64_pad,
             row_invariant_128x64_bk64_pad,
+            row_invariant_pitched,
         ) = if stream.context().supports_wmma() {
             let module = crate::backend::gpu::cubin::module(stream.context(), "gemm_skinny")?;
             let function = module.load_function("gemm_skinny_bf16")?;
@@ -496,9 +498,15 @@ impl Blas {
                 qualify_tile("gemm_bf16_row_invariant_64_bk64", 128)?,
                 qualify_tile("gemm_bf16_row_invariant_64x128_bk64_pad", 128)?,
                 qualify_tile("gemm_bf16_row_invariant_128x64_bk64_pad", 256)?,
+                (identity.architecture == "gfx1151")
+                    .then(|| {
+                        qualify_tile("gemm_bf16_row_invariant_pitched", 256)?
+                            .context("pitched WMMA resource qualification")
+                    })
+                    .transpose()?,
             )
         } else {
-            (None, None, None, None, None, None)
+            (None, None, None, None, None, None, None)
         };
         let mut result = Self {
             handles: Arc::new(Handles {
@@ -516,6 +524,7 @@ impl Blas {
             row_invariant_64_bk64,
             row_invariant_64x128_bk64_pad,
             row_invariant_128x64_bk64_pad,
+            row_invariant_pitched,
             bias_add: None,
             rounded_output: RefCell::new(None),
             fp8: None,
@@ -1364,7 +1373,7 @@ impl Blas {
                 )
             },
             DenseBackend::RowInvariant => {
-                self.launch_row_invariant_wmma(shape, ptrs, [1.0, 0.0], 0, 0)
+                self.launch_row_invariant_wmma(shape, ptrs, [1.0, 0.0], 0, 0, None)
             }
         }
     }
@@ -1880,6 +1889,7 @@ impl Blas {
                 [1.0, 0.0],
                 bias.ptr,
                 bias_mode,
+                None,
             );
         }
         if mode == LinearBiasMode::AfterOutputRound {
@@ -1994,6 +2004,7 @@ impl Blas {
                 [1.0, 0.0],
                 0,
                 0,
+                None,
             );
         }
         if plan.choice.implementation == Implementation::Wmma {
@@ -2720,6 +2731,14 @@ impl Blas {
         Ok(blocks as f64 / cu as f64)
     }
 
+    pub(crate) fn pad_ffn_input(&self, output: usize, input: usize) -> bool {
+        // gfx1151, BF16 14336 columns: +256 B per X row reduced kernel time by 19%.
+        let families = self.row_families.borrow();
+        self.row_invariant_pitched.is_some()
+            && (input * size_of::<bf16>()).is_multiple_of(4096)
+            && matches!(families.get(&(output, input)), Some(RowFamily::Wmma))
+    }
+
     pub(crate) fn bf16_row_family(&self) -> bool {
         true
     }
@@ -3031,8 +3050,8 @@ impl Blas {
                 "accumulating row family not bound"
             );
             ensure!(
-                x_pitch == input as u64 && y_pitch == output as u64,
-                "fixed accumulating family requires dense rows"
+                y_pitch == output as u64,
+                "fixed accumulating family requires dense output rows"
             );
             let shape = LinearShape {
                 rows,
@@ -3045,6 +3064,14 @@ impl Blas {
                 .get(&shape)
                 .cloned()
                 .context("accumulating family was not prepared")?;
+            let padded = x_pitch != input as u64;
+            if padded {
+                ensure!(
+                    x_pitch == input as u64 + 128 && lt_plan.is_none(),
+                    "invalid X pitch"
+                );
+                x.validate()?;
+            }
             if let Some(plan) = lt_plan {
                 return self.launch_lt_plan(&plan, [weight.ptr, x.ptr, y.0.ptr], alpha, beta);
             }
@@ -3054,6 +3081,7 @@ impl Blas {
                 [alpha, beta],
                 0,
                 0,
+                padded.then_some([weight.stride[0] as i32, x_pitch as i32]),
             );
         }
         unsafe {
@@ -3145,8 +3173,14 @@ impl Blas {
         scale: [f32; 2],
         bias_ptr: u64,
         bias_mode: i32,
+        pitches: Option<[i32; 2]>,
     ) -> Result<()> {
-        let (function, bout, brow, threads) = self.select_row_invariant_tile(shape, pointers)?;
+        let (function, bout, brow, threads) = if pitches.is_some() {
+            let f = self.row_invariant_pitched.as_ref();
+            (f.context("missing pitched WMMA")?, 128, 64, 256)
+        } else {
+            self.select_row_invariant_tile(shape, pointers)?
+        };
         let [w, x, y] = pointers;
         let [alpha, beta] = scale;
         let (rows_i, out_i, in_i) = (shape.rows as i32, shape.output as i32, shape.input as i32);
@@ -3156,8 +3190,8 @@ impl Blas {
         let grid_x = u32::try_from(gx)?;
         let grid_y = u32::try_from(gy)?;
         unsafe {
-            self.stream
-                .launch_builder(function)
+            let mut launch = self.stream.launch_builder(function);
+            launch
                 .arg(&w)
                 .arg(&x)
                 .arg(&y)
@@ -3168,12 +3202,15 @@ impl Blas {
                 .arg(&beta)
                 .arg(&bias_ptr)
                 .arg(&bias_mode)
-                .arg(&swz)
-                .launch(LaunchConfig {
-                    grid_dim: (grid_x, grid_y, 1),
-                    block_dim: (threads, 1, 1),
-                    shared_mem_bytes: 0,
-                })?;
+                .arg(&swz);
+            if let Some([ldw, ldx]) = pitches {
+                launch.arg(&ldw).arg(&ldx);
+            }
+            launch.launch(LaunchConfig {
+                grid_dim: (grid_x, grid_y, 1),
+                block_dim: (threads, 1, 1),
+                shared_mem_bytes: 0,
+            })?;
         }
         Ok(())
     }

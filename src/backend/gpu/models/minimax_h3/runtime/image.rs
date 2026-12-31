@@ -307,6 +307,18 @@ impl ImageDit {
                         &ffn_profile,
                         usize::MAX,
                     )?;
+                    #[cfg(feature = "rocm")]
+                    let mut choices = choices;
+                    #[cfg(feature = "rocm")]
+                    if shorter.is_empty()
+                        && blas.pad_ffn_input(spec.hidden, spec.ffn)
+                        && let Some(p) = choices
+                            .iter_mut()
+                            .find(|p| p.chunk == rows && p.storage == FfnStorage::HalfAlias)
+                    {
+                        p.storage = FfnStorage::PaddedHalfAlias;
+                        p.allocation = p.retained_bytes(spec.ffn)?;
+                    }
                     let plan = FfnPlan::price_image(
                         choices,
                         budget,

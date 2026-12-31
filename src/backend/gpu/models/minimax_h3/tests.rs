@@ -314,6 +314,15 @@ fn image_ffn_uses_single_budget_reserve_without_double_subtraction() -> Result<(
         plan(1_026, 256.0 / 189.0),
         plan(821, 256.0 / 147.0),
     ];
+    let mut padded = FfnPlan {
+        storage: FfnStorage::PaddedHalfAlias,
+        ..choices[0]
+    };
+    padded.allocation = padded.retained_bytes(14336)?;
+    let bytes = rows * (28672 + 256);
+    assert_eq!(padded.allocation, bytes);
+    assert!(FfnPlan::select(&[padded], bytes - 1).is_err());
+    assert_eq!(FfnPlan::select(&[padded], bytes)?.allocation, bytes);
     let total = 25_252_724_736usize;
     let reserve = crate::generate::prefill::device_reserve(total);
     let fixed_and_pending = 12_000_000_000usize;

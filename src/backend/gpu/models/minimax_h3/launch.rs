@@ -77,6 +77,8 @@ pub(crate) struct BlockKernels {
     pub(super) rotary_q: crate::backend::gpu::CudaFunction,
     pub(super) rotary_kv: crate::backend::gpu::CudaFunction,
     pub(super) swiglu: crate::backend::gpu::CudaFunction,
+    #[cfg(feature = "rocm")]
+    swiglu_padded: crate::backend::gpu::CudaFunction,
     rounded_update: CudaFunction,
     rounded_update_64x128: bool,
     gemm_module: Arc<CudaModule>,
@@ -186,6 +188,8 @@ impl BlockKernels {
             rotary_q: norm_module.load_function("rmsnorm_rotary_q_rows")?,
             rotary_kv: norm_module.load_function("rmsnorm_rotary_kv_rows")?,
             swiglu: act_module.load_function("silu_mul")?,
+            #[cfg(feature = "rocm")]
+            swiglu_padded: act_module.load_function("silu_mul_pad128")?,
             rounded_update: gemm_module.load_function(
                 if Self::uses_rounded_update_64x128(&d.info.arch) {
                     "gemm_rounded_update_64x128"
@@ -754,7 +758,7 @@ impl BlockWork {
     ) -> Result<()> {
         let allocation = match plan.storage {
             FfnStorage::FullAlias => 0,
-            FfnStorage::HalfAlias => FfnPlan::gated_allocation(plan.chunk, spec.ffn)?,
+            FfnStorage::HalfAlias | FfnStorage::PaddedHalfAlias => plan.retained_bytes(spec.ffn)?,
             FfnStorage::Owned
                 if plan.chunk == self.chunk
                     && self.ffn_hidden.is_some()
@@ -799,7 +803,7 @@ impl BlockWork {
                 self.ffn_hidden = None;
                 self.ffn_gated = None;
             }
-            FfnStorage::HalfAlias => {
+            FfnStorage::HalfAlias | FfnStorage::PaddedHalfAlias => {
                 self.ffn_hidden = None;
                 self.ffn_gated = None;
                 self.hidden = rows_view(
@@ -810,8 +814,9 @@ impl BlockWork {
                     2 * spec.ffn,
                     2 * spec.ffn,
                 )?;
-                let gated = s.alloc_zeros::<bf16>(plan.chunk * spec.ffn)?;
-                self.gated = matrix(&gated, s, plan.chunk, spec.ffn)?;
+                let pitch = plan.storage.gated_pitch(spec.ffn);
+                let gated = s.alloc_zeros::<bf16>(plan.chunk * pitch)?;
+                self.gated = rows_view(&gated, s, 0, plan.chunk, spec.ffn, pitch)?;
                 self.ffn_gated = Some(gated);
             }
             FfnStorage::Owned => {
@@ -2248,8 +2253,15 @@ pub(super) fn ffn_forward<const SHIFT_INPUT: bool, const LORA: bool>(
         let cfg = ops::silu_mul_grid(n, f, hidden, gated)?;
         c.kernels
             .prepare_fp16_store(s, &c.kernels.act_module, "act")?;
+        let swiglu = &c.kernels.swiglu;
+        #[cfg(feature = "rocm")]
+        let swiglu = if work.gated.stride[0] == f as u64 {
+            swiglu
+        } else {
+            &c.kernels.swiglu_padded
+        };
         unsafe {
-            s.launch_builder(&c.kernels.swiglu)
+            s.launch_builder(swiglu)
                 .arg(&hidden)
                 .arg(&gated)
                 .arg(&i32::try_from(n)?)
