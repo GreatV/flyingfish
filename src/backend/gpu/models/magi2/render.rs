@@ -273,7 +273,8 @@ impl Pipeline {
     ) -> Result<()> {
         let rt = super::Runtime::new(ordinal, runtime)?;
         let device = &rt.device;
-        let (budget, available) = SupplyBudget::detect(device, &root.join("base"))?;
+        let (budget, available) =
+            SupplyBudget::detect(device, &root.join("base"), spec.moe.expert_ffn)?;
         let required = Self::fit_requirements(
             (
                 &budget,

@@ -112,6 +112,7 @@ fn check_fit_budget_pins_exact_and_minus_one_byte_boundaries() -> Result<()> {
         host_reserve: crate::generate::prefill::host_reserve(44 << 30),
         alignment: 4096,
         unified: false,
+        expert_sub: Some(8192),
     };
     let dir = crate::test_support::TempDir::new("magi2-video-fit")?;
     let cfg = serde_json::json!({
@@ -151,17 +152,22 @@ fn check_fit_budget_pins_exact_and_minus_one_byte_boundaries() -> Result<()> {
                     audio_rows,
                     256,
                 ];
-                let expected_vram =
-                    super::super::forward_reservation_bytes(&spec, budget.page, rows, streamed, 1)?
-                        + (34 << 20)
-                        + crate::generate::prefill::pinned_mapping_bytes(
-                            2,
-                            budget.largest(&spec),
-                            budget.page,
-                            false,
-                        )
-                        + adapters
-                        + budget.device_reserve;
+                let expected_vram = super::super::forward_reservation_bytes(
+                    &spec,
+                    budget.page,
+                    rows,
+                    streamed,
+                    1,
+                    budget.expert_sub,
+                )? + (34 << 20)
+                    + crate::generate::prefill::pinned_mapping_bytes(
+                        2,
+                        budget.largest(&spec),
+                        budget.page,
+                        false,
+                    )
+                    + adapters
+                    + budget.device_reserve;
                 assert_eq!(vram, expected_vram);
                 let ring = slot + 2 * budget.alignment;
                 let future = 4

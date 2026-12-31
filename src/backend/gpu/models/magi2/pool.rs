@@ -312,7 +312,11 @@ fn host_charge(bytes: usize) -> usize {
 }
 
 impl SupplyBudget {
-    pub(super) fn detect(device: &Device, dir: &Path) -> Result<(Self, (usize, usize))> {
+    pub(super) fn detect(
+        device: &Device,
+        dir: &Path,
+        expert_ffn: usize,
+    ) -> Result<(Self, (usize, usize))> {
         use crate::generate::prefill::{device_reserve, host_reserve};
         model::finish_stage(device)?;
         let (free, total) = device.ctx.mem_get_info()?;
@@ -325,6 +329,7 @@ impl SupplyBudget {
                 host_reserve: host_reserve(host),
                 alignment: usize::try_from(crate::experts::disk::directory_alignment(dir)?)?,
                 unified: device.unified_pool()?,
+                expert_sub: expert_sub_cap(&device.info, expert_ffn),
             },
             (free, host),
         ))
@@ -373,6 +378,7 @@ impl SupplyBudget {
             rows,
             streamed_pair_bytes(spec, &vec![true; spec.layers]),
             width,
+            self.expert_sub,
         )?;
         let gpu = keep + self.staging(spec, batch);
         let host = 3 * host_charge(batch + 2 * self.alignment)
@@ -453,7 +459,7 @@ impl Model {
         for row in identity.chunks_exact_mut(dim) {
             row[dim / 2..].fill(1.);
         }
-        let shape = WorkShape::of(spec);
+        let shape = WorkShape::of(spec, self.expert_sub);
         let mut arena = Arena::new(
             s,
             shape,
@@ -465,6 +471,7 @@ impl Model {
                 0,
                 width,
                 blocks,
+                self.expert_sub,
             ),
         )?;
         let mut state = arena.take::<bf16>(s, rows * spec.streams * spec.hidden)?;
@@ -546,7 +553,8 @@ impl Model {
     pub fn expert_pool(&self, rows: [usize; 3]) -> Result<ExpertPool> {
         let spec = &self.spec;
         let m = &spec.moe;
-        let (budget, available) = SupplyBudget::detect(&self.rt.device, &self.dir)?;
+        let (budget, available) =
+            SupplyBudget::detect(&self.rt.device, &self.dir, spec.moe.expert_ffn)?;
         let (page, segment, unified) = (budget.page, budget.segment, budget.unified);
         let mut streamed = vec![true; spec.layers];
         let stream = streamed_pair_bytes(spec, &streamed);
@@ -554,7 +562,8 @@ impl Model {
             let (width, gpu) = budget.select(spec, rows, (free, available.1))?;
             let batch = batch_bytes(spec, width)?;
             let space = Some(gpu - budget.staging(spec, batch));
-            let (keep, blocks) = forward_plan(spec, page, rows, stream, width, space)?;
+            let (keep, blocks) =
+                forward_plan(spec, page, rows, stream, width, space, budget.expert_sub)?;
             Ok((width, gpu, batch, keep, blocks))
         };
         let (width, gpu, batch, _, blocks) = plan(available.0)?;
@@ -564,7 +573,7 @@ impl Model {
             .sum::<usize>();
         let all_gpu = (layers + total / width * batch.next_multiple_of(page))
             .next_multiple_of(segment)
-            + forward_bytes(spec, page, rows, 0, width, blocks)
+            + forward_bytes(spec, page, rows, 0, width, blocks, budget.expert_sub)
             + pinned_mapping_bytes(3, batch + 2 * budget.alignment, page, unified);
         let (workers, rate) = if all_gpu <= gpu {
             (1, 0.)
@@ -589,7 +598,7 @@ impl Model {
         let count = total / width;
         let reserve = |mask: &[bool]| {
             let stream = streamed_pair_bytes(spec, mask);
-            forward_bytes(spec, page, rows, stream, width, blocks)
+            forward_bytes(spec, page, rows, stream, width, blocks, budget.expert_sub)
         };
         let slots = (2 * stride).next_multiple_of(segment);
         let mut ram =
@@ -811,6 +820,8 @@ impl Layer {
             route_heads: self.moe.heads,
             top_k: self.moe.top_k,
             experts: self.moe.experts,
+            expert_ffn: self.moe.expert_ffn,
+            expert_sub: self.expert_sub,
         }
     }
     pub(super) fn workspace(&self, rows: usize, width: usize) -> Result<usize> {

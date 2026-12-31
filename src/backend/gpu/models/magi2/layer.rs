@@ -539,6 +539,18 @@ impl Layer {
                 .launch(across(groups)?)?;
         }
         let (token, row, order) = (&m.token, &m.row, &m.order);
+        let mut split = match (&self.rt.kernels.experts_sm80, self.expert_sub) {
+            (Some((gu, dn)), Some(cap)) => {
+                let sub = cap.min(budget);
+                Some((gu, dn, sub, mem.take::<bf16>(s, sub * self.moe.expert_ffn)?))
+            }
+            _ => None,
+        };
+        let tile_width = if split.is_some() {
+            EXPERT_TILE_SM80
+        } else {
+            EXPERT_TILE
+        };
         for lo in (0..slots).step_by(pool.width) {
             let (id, [gate, down]) = pool.acquire(s, self.index, lo)?;
             let ranges =
@@ -547,13 +559,20 @@ impl Layer {
                 pool.release(s, id)?;
             }
             for (i, pass) in ranges.iter().enumerate() {
+                let (base, count) = (offset[pass.start], offset[pass.end] - offset[pass.start]);
                 let (mut tile_slot, mut tile_entry) = (vec![], vec![]);
                 let (mut tile_start, mut tile_count) = (vec![], vec![]);
+                let (mut sub_passes, mut sub_base, mut sub_mark) = (vec![], base, 0usize);
+                let sub_cap = split.as_ref().map_or(usize::MAX, |v| v.2);
                 for slot in pass.clone() {
-                    let entry = slot - lo;
-                    let mut a = offset[slot];
+                    let (entry, mut a) = (slot - lo, offset[slot]);
                     while a < offset[slot + 1] {
-                        let n = (offset[slot + 1] - a).min(EXPERT_TILE);
+                        let n = (offset[slot + 1] - a).min(tile_width);
+                        if a + n - sub_base > sub_cap {
+                            sub_passes.push((sub_mark, tile_slot.len() - sub_mark, sub_base));
+                            sub_mark = tile_slot.len();
+                            sub_base = a;
+                        }
                         tile_slot.push(i32_of(slot)?);
                         tile_entry.push(i32_of(entry)?);
                         tile_start.push(i32_of(a)?);
@@ -561,8 +580,9 @@ impl Layer {
                         a += n;
                     }
                 }
-                let base = offset[pass.start];
-                let count = offset[pass.end] - base;
+                if tile_slot.len() > sub_mark {
+                    sub_passes.push((sub_mark, tile_slot.len() - sub_mark, sub_base));
+                }
                 let tiles = u32::try_from(tile_slot.len())?;
                 let mut part = mem.clone();
                 let mut upload = |v: &[i32]| part.copy(s, v);
@@ -577,29 +597,76 @@ impl Layer {
                 } else {
                     0u64
                 };
+                let (ew, ef) = (i32_of(EXPERT_WIDTH)?, i32_of(self.moe.expert_ffn)?);
                 unsafe {
-                    s.launch_builder(&self.rt.kernels.experts)
-                        .arg(&ptr(input, s))
-                        .arg(&gate)
-                        .arg(&down)
-                        .arg(&ptr(&tile_slot, s))
-                        .arg(&ptr(&tile_entry, s))
-                        .arg(&ptr(&tile_start, s))
-                        .arg(&ptr(&tile_count, s))
-                        .arg(&ptr(token, s))
-                        .arg(&ptr(&m.probs, s))
-                        .arg(&ptr(row, s))
-                        .arg(&ptr_mut(&mut m.contrib, s))
-                        .arg(&i64::try_from(base)?)
-                        .arg(&i32_of(heads)?)
-                        .arg(&i32_of(experts)?)
-                        .arg(&i32_of(EXPERT_WIDTH)?)
-                        .arg(&i32_of(self.moe.expert_ffn)?)
-                        .launch(LaunchConfig {
-                            grid_dim: (tiles, 1, 1),
-                            block_dim: (256, 1, 1),
-                            shared_mem_bytes: u32::try_from(expert_shared_bytes())?,
-                        })?;
+                    if let Some((f_gu, f_dn, _, h_buf)) = &mut split {
+                        let (smem, gu_y) = (
+                            u32::try_from(EXPERT_SM80_SHARED)?,
+                            u32::try_from(self.moe.expert_ffn / 64)?,
+                        );
+                        for (mark, sub_tiles, sb) in sub_passes {
+                            let (off, gx) = ((mark * 4) as u64, u32::try_from(sub_tiles)?);
+                            let (ps, pe) = (ptr(&tile_slot, s) + off, ptr(&tile_entry, s) + off);
+                            let (pst, pc) = (ptr(&tile_start, s) + off, ptr(&tile_count, s) + off);
+                            let cfg = |gy| LaunchConfig {
+                                grid_dim: (gx, gy, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: smem,
+                            };
+                            s.launch_builder(f_gu)
+                                .arg(&ptr(input, s))
+                                .arg(&gate)
+                                .arg(&ps)
+                                .arg(&pe)
+                                .arg(&pst)
+                                .arg(&pc)
+                                .arg(&ptr(token, s))
+                                .arg(&ptr_mut(h_buf, s))
+                                .arg(&i64::try_from(sb)?)
+                                .arg(&i32_of(heads)?)
+                                .arg(&i32_of(experts)?)
+                                .arg(&ew)
+                                .arg(&ef)
+                                .launch(cfg(gu_y))?;
+                            s.launch_builder(f_dn)
+                                .arg(&ptr(h_buf, s))
+                                .arg(&down)
+                                .arg(&pe)
+                                .arg(&pst)
+                                .arg(&pc)
+                                .arg(&ptr(&m.probs, s))
+                                .arg(&ptr(row, s))
+                                .arg(&ptr_mut(&mut m.contrib, s))
+                                .arg(&i64::try_from(sb)?)
+                                .arg(&i64::try_from(base)?)
+                                .arg(&ew)
+                                .arg(&ef)
+                                .launch(cfg(4))?;
+                        }
+                    } else {
+                        s.launch_builder(&self.rt.kernels.experts)
+                            .arg(&ptr(input, s))
+                            .arg(&gate)
+                            .arg(&down)
+                            .arg(&ptr(&tile_slot, s))
+                            .arg(&ptr(&tile_entry, s))
+                            .arg(&ptr(&tile_start, s))
+                            .arg(&ptr(&tile_count, s))
+                            .arg(&ptr(token, s))
+                            .arg(&ptr(&m.probs, s))
+                            .arg(&ptr(row, s))
+                            .arg(&ptr_mut(&mut m.contrib, s))
+                            .arg(&i64::try_from(base)?)
+                            .arg(&i32_of(heads)?)
+                            .arg(&i32_of(experts)?)
+                            .arg(&i32_of(EXPERT_WIDTH)?)
+                            .arg(&i32_of(self.moe.expert_ffn)?)
+                            .launch(LaunchConfig {
+                                grid_dim: (tiles, 1, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: u32::try_from(expert_shared_bytes())?,
+                            })?;
+                    }
                     if i + 1 == ranges.len() {
                         pool.release(s, id)?;
                     }
