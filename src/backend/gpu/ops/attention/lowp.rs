@@ -29,6 +29,7 @@ pub(crate) struct LowpKernels {
     pub rotary_kv: CudaFunction,
     pub k_mean: CudaFunction,
     pub quantize_k: CudaFunction,
+    pub pack_v: Option<CudaFunction>,
     pub attention: CudaFunction,
     pub fp8: bool,
     pub tma: bool,
@@ -124,6 +125,7 @@ fn bind_sm89(device: &Device) -> Result<LowpKernels> {
         rotary_kv: norm.load_function("rmsnorm_rotary_kv_lowp")?,
         k_mean: module.load_function("lowp_k_channel_mean")?,
         quantize_k: module.load_function("lowp_k_quantize_i8")?,
+        pack_v: v_packer(device, &module)?,
         attention,
         fp8,
         tma,
@@ -299,6 +301,7 @@ use crate::backend::gpu::tma::TensorMapElement;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Fp8Launch<'a> {
+    pub pack_v: Option<&'a CudaFunction>,
     pub q: &'a CudaSlice<i8>,
     pub q_scale: &'a CudaSlice<f32>,
     pub k: &'a CudaSlice<i8>,
@@ -312,6 +315,18 @@ pub(crate) struct Fp8Launch<'a> {
     pub tma: bool,
 }
 
+#[cfg(any(feature = "cuda", test))]
+fn v_packer(
+    device: &Device,
+    module: &Arc<crate::backend::gpu::CudaModule>,
+) -> Result<Option<CudaFunction>> {
+    if matches!(device.info.arch, DeviceArchitecture::Cuda(89)) {
+        Ok(Some(module.load_function("lowp_pack_v")?))
+    } else {
+        Ok(None)
+    }
+}
+
 pub(crate) fn launch_fp8(
     s: &Arc<CudaStream>,
     function: &CudaFunction,
@@ -320,6 +335,14 @@ pub(crate) fn launch_fp8(
     let launch = attention_launch(attn.rows, attn.heads, attn.shared)?;
     let rows_i = i32::try_from(attn.rows)?;
     let heads_i = i32::try_from(attn.heads)?;
+    if let Some(pack) = attn.pack_v {
+        unsafe {
+            s.launch_builder(pack)
+                .arg(attn.v)
+                .arg(&rows_i)
+                .launch(k_quantize_launch(attn.rows, attn.heads)?)?;
+        }
+    }
     if attn.tma {
         launch_fp8_tma(s, function, attn, launch, rows_i, heads_i)?;
     } else {

@@ -1640,6 +1640,7 @@ fn launch_low_precision(
             s,
             &lowp.attention,
             &crate::backend::gpu::ops::attention::lowp::Fp8Launch {
+                pack_v: lowp.pack_v.as_ref(),
                 q: &buffers.q,
                 q_scale: &buffers.q_scale,
                 k: &buffers.k,

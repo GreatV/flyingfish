@@ -179,6 +179,7 @@ struct Kernels {
     quant_k_mean: CudaFunction,
     quant_k: CudaFunction,
     quant_v: CudaFunction,
+    pack_v: Option<CudaFunction>,
     fp8: CudaFunction,
     fp16: CudaFunction,
 }
@@ -197,6 +198,7 @@ impl Kernels {
             quant_k_mean: module.load_function("lowp_k_channel_mean")?,
             quant_k: module.load_function("lowp_k_quantize_i8")?,
             quant_v: module.load_function("lowp_quantize_v_e4m3")?,
+            pack_v: super::v_packer(device, &module)?,
             fp8,
             fp16,
         })
@@ -349,24 +351,24 @@ impl Kernels {
         let rows_i = i32::try_from(args.rows)?;
         let heads_i = i32::try_from(args.heads)?;
         if args.fp8 {
-            unsafe {
-                self.stream
-                    .launch_builder(&self.fp8)
-                    .arg(args.q)
-                    .arg(args.q_scale)
-                    .arg(args.k)
-                    .arg(args.k_scale)
-                    .arg(args.v_e4m3)
-                    .arg(args.v_scale)
-                    .arg(&mut out)
-                    .arg(&rows_i)
-                    .arg(&heads_i)
-                    .launch(super::attention_launch(
-                        args.rows,
-                        args.heads,
-                        super::FP8_SHARED,
-                    )?)?;
-            }
+            super::launch_fp8(
+                &self.stream,
+                &self.fp8,
+                &super::Fp8Launch {
+                    pack_v: self.pack_v.as_ref(),
+                    q: args.q,
+                    q_scale: args.q_scale,
+                    k: args.k,
+                    k_scale: args.k_scale,
+                    v: args.v_e4m3,
+                    v_scale: args.v_scale,
+                    out: &out,
+                    rows: args.rows,
+                    heads: args.heads,
+                    shared: super::FP8_SHARED,
+                    tma: false,
+                },
+            )?;
         } else {
             unsafe {
                 self.stream
@@ -1252,6 +1254,7 @@ fn lowp_attention_both_kernels() -> Result<()> {
                 &kernels.stream,
                 &bound.attention,
                 &super::Fp8Launch {
+                    pack_v: bound.pack_v.as_ref(),
                     q: &quantized.q,
                     q_scale: qs,
                     k: &quantized.k,
@@ -1400,16 +1403,22 @@ fn lowp_attention_cubin_resources() -> Result<()> {
             "attention_lowp_d128_fp8",
             "attention_lowp_d128_fp16",
             "lowp_quantize_v_e4m3",
+            "lowp_pack_v",
         ] {
             let required = matches!(
                 (name, sm),
                 ("attention_lowp_d128_fp8", 89 | 90 | 120 | 121)
                     | ("attention_lowp_d128_fp16", 80 | 86 | 89 | 90 | 120 | 121)
                     | ("lowp_quantize_v_e4m3", 89 | 90 | 120 | 121)
+                    | ("lowp_pack_v", 89)
             );
-            let trap = sm == 75;
+            let trap = sm == 75 && name != "lowp_pack_v";
             match function_resources(&dump, name).ok() {
                 Some((reg, stack, local)) => {
+                    ensure!(
+                        name != "lowp_pack_v" || sm == 89,
+                        "unexpected {name} on sm_{sm}"
+                    );
                     println!(
                         "lowp_attention_cubin sm_{sm} {name} REG={reg} STACK={stack} LOCAL={local}"
                     );

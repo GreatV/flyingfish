@@ -1,13 +1,10 @@
-// QK is INT8 m16n8k32. PV is e4m3 on sm_89, sm_90, and sm_120, and FP16 on sm_80 and sm_86.
-// Dynamic shared memory is 41728 bytes for e4m3 and 49664 bytes for FP16.
-// Setup accepts sm_80, sm_86, sm_89, sm_90, and sm_120. sm_75 traps at entry.
-// Mode B: each 64-row query tile subtracts its channel mean before the INT8 scale.
-// The FP16 kernel adds attn_scale * dot(q_bar, K - k_mean) before softmax.
-// That add is a separate call. The 128*64 fp32 accumulators sit in 32768 bytes of static shared across it.
-// FP8 dynamic smem is 41728 bytes. FP16 dynamic smem is 49664 bytes.
-// FP16 and e4m3 both store P over K and load Q and the Q scale once per query tile.
-// sm_80, sm_86, sm_89, sm_90, and sm_120 copy the next fp16 K tile into the first 8192 bytes of acc_park and the next raw bf16 V tile into the score buffer during PV.
-// sm_89, sm_90, and sm_120 copy the next e4m3 K tile into scores+0 and the next raw e4m3 V tile into scores+8192. Both are 8192 bytes. Dynamic shared stays 41728.
+// QK uses INT8 m16n8k32. PV uses E4M3 on sm_89/90/120/121 and FP16 on sm_80/86. sm_75 traps.
+// Dynamic shared memory is 41728 bytes for E4M3 and 49664 bytes for FP16.
+// FP16 centers each 64-row Q tile and adds attn_scale * dot(q_bar, K - k_mean) before softmax.
+// The 128*64 FP32 accumulators occupy 32768 bytes of static shared across the correction call.
+// sm_89 E4M3 keeps P in registers. FP16 and the other E4M3 kernels here overwrite K with P.
+// FP16 stages the next K in acc_park and raw BF16 V in scores.
+// sm_90/120/121 stage the next E4M3 K and V in scores at offsets 0 and 8192.
 #include "../arch/gpu_compat.cuh"
 #include "../quant/lowp_quant.cuh"
 #include <stdint.h>
@@ -66,7 +63,7 @@ __device__ __forceinline__ float lowp_corr_bf16(const __nv_bfloat16* row, int ch
 #define LOWP_CP_ASYNC_FP16 0
 #endif
 #if defined(__CUDA_ARCH__) && !defined(__HIP__) && \
-    (__CUDA_ARCH__ == 890 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
+    (__CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)
 #define LOWP_CP_ASYNC_E4M3 1
 #else
 #define LOWP_CP_ASYNC_E4M3 0
@@ -446,24 +443,15 @@ __device__ void attention_lowp(const int8_t* q, const float* q_scale, const int8
     for (int k0 = 0; k0 < rows; k0 += kLowpQueries) {
 #if LOWP_CP_ASYNC_KV
         const int8_t* k_tile = k_s;
-        if constexpr (FP16_PV) {
-            if (k0 == 0) {
-                load_i8_tile(k_s, k_head, rows, kLowpDim, k0);
-                load_bf16_v_as_f16(v16, static_cast<const __nv_bfloat16*>(v), rows, head, k0);
-                lowp_cp_wait0();
-            } else {
-                lowp_cp_wait0();
-                __syncthreads();
-                convert_bf16_tile_as_f16(v16, reinterpret_cast<const __nv_bfloat16*>(scores));
-                k_tile = reinterpret_cast<const int8_t*>(acc_park);
-            }
-        } else {
-#if LOWP_CP_ASYNC_E4M3
-            load_e4m3_kv_tile(k_s, v8, scores, k_head, static_cast<const uint8_t*>(v), rows, head, k0);
-#else
+        if (k0 == 0) {
             load_i8_tile(k_s, k_head, rows, kLowpDim, k0);
-            load_e4m3_v(v8, static_cast<const uint8_t*>(v), rows, head, k0);
-#endif
+            load_bf16_v_as_f16(v16, static_cast<const __nv_bfloat16*>(v), rows, head, k0);
+            lowp_cp_wait0();
+        } else {
+            lowp_cp_wait0();
+            __syncthreads();
+            convert_bf16_tile_as_f16(v16, reinterpret_cast<const __nv_bfloat16*>(scores));
+            k_tile = reinterpret_cast<const int8_t*>(acc_park);
         }
 #elif LOWP_CP_ASYNC_FP16
         if constexpr (FP16_PV) {
@@ -725,6 +713,199 @@ __device__ void attention_lowp(const int8_t* q, const float* q_scale, const int8
 
 #endif
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+// V tile: [keys, 128] to [128, keys], including a compact final tile.
+extern "C" __global__ void lowp_pack_v(uint8_t* v, int rows) {
+    if (blockDim.x != 128 || blockDim.y != 1 || blockDim.z != 1 || gridDim.z != 1 || rows <= 0 ||
+        blockIdx.x >= (rows + 63u) / 64 || !v) {
+        FF_TRAP();
+        return;
+    }
+    __shared__ uint8_t tmp[64][132];
+    const int t = threadIdx.x, row = blockIdx.x * 64, len = min(rows - row, 64);
+    v += (static_cast<long long>(blockIdx.y) * rows + row) * 128;
+    for (int i = 0; i < len; ++i)
+        tmp[i][t] = v[i * 128 + t];
+    __syncthreads();
+    for (int i = t; i < 128 * len; i += 128)
+        v[i] = tmp[i % len][i / len];
+}
+
+__device__ __forceinline__ void lowp_ldmatrix4(unsigned (&r)[4], const void* p) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(lowp_smem_u32(p)));
+}
+
+__device__ __forceinline__ int swizzle_128(int r, int s) {
+    return r * 128 + ((s ^ (r & 7)) * 16);
+}
+__device__ __forceinline__ int swizzle_64(int r, int s) {
+    return r * 64 + ((s ^ ((r >> 1) & 3)) * 16);
+}
+
+__device__ __forceinline__ void stage_fp8_89(char* b, const int8_t* k, const uint8_t* v, int len) {
+    unsigned t;
+    asm volatile("mov.u32 %0, %%tid.x;" : "=r"(t));
+    if (len >= 64) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            lowp_cp16(b + swizzle_128(t / 8, t % 8) + 2048 * i, k + (t + 128 * i) * 16, 16);
+            lowp_cp16(b + 8192 + swizzle_64(t / 4, t % 4) + 2048 * i, v + (t + 128 * i) * 16, 16);
+        }
+    } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int r = t / 8 + 16 * i;
+            lowp_cp16(b + swizzle_128(r, t % 8), r < len ? k + (t + 128 * i) * 16 : k, r < len ? 16 : 0);
+        }
+#pragma unroll 1
+        for (int i = 0; i < 64; ++i)
+            b[8192 + swizzle_64(t, i >> 4) + (i & 15)] = i < len ? v[t * len + i] : 0;
+    }
+    lowp_cp_commit();
+}
+
+__device__ __forceinline__ void attention_fp8_89(const int8_t* q, const float* qs, const int8_t* k, const float* ks,
+                                                 const uint8_t* v, const float* vs, __nv_bfloat16* out, int rows,
+                                                 int heads) {
+    extern __shared__ __align__(16) char smem[];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, g = lane >> 2, sub = lane & 3;
+    const int h = blockIdx.y, q0 = blockIdx.x * 64, qr = warp * 16 + g;
+    const long long kv = static_cast<long long>(h) * rows;
+    k += kv * 128;
+    v += kv * 128;
+    ks += kv;
+    vs += kv;
+    // Q, two K/V pairs, then one 64-float scale table for each of Q, K, V.
+    static_assert(5 * kLowpQueries * kLowpDim + 3 * kLowpQueries * sizeof(float) == kLowpFp8Smem);
+    float* scale = reinterpret_cast<float*>(smem + 40960);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int r = t / 8 + 16 * i;
+        const long long idx = (static_cast<long long>(q0 + r) * heads + h) * 128;
+        lowp_cp16(smem + swizzle_128(r, t % 8), q0 + r < rows ? q + idx + (t % 8) * 16 : q, q0 + r < rows ? 16 : 0);
+    }
+    if (t < 64) scale[t] = q0 + t < rows ? qs[(q0 + t) * heads + h] : 0.0f;
+    stage_fp8_89(smem + 8192, k, v, rows);
+    float acc[16][4] = {};
+    float peak[2] = {-INFINITY, -INFINITY}, sum[2] = {};
+    for (int start = 0; start < rows; start += 64) {
+        const int page = (start & 64) * 256;
+        char* b = smem + 8192 + page;
+        if (t < 64) {
+            scale[64 + t] = start + t < rows ? ks[start + t] : 0.0f;
+            scale[128 + t] = start + t < rows ? vs[start + t] : 0.0f;
+        }
+        lowp_cp_wait0();
+        __syncthreads();
+        const int next = start + 64;
+        if (next < rows) stage_fp8_89(smem + 24576 - page, k + next * 128, v + next * 128, rows - next);
+        float prob[8][4];
+        unsigned tid_q;
+        asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tid_q));
+        const int qlane = tid_q & 31;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            int a[2][4] = {};
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                unsigned x[4], y[4];
+                lowp_ldmatrix4(x, smem + swizzle_128((tid_q >> 5) * 16 + (qlane & 15), 2 * j + qlane / 16));
+                lowp_ldmatrix4(y, b + swizzle_128(p * 16 + (qlane & 7) + 8 * (qlane / 16), 2 * j + ((qlane >> 3) & 1)));
+                mma_s8(a[0], x[0], x[1], x[2], x[3], y[0], y[1]);
+                mma_s8(a[1], x[0], x[1], x[2], x[3], y[2], y[3]);
+            }
+#pragma unroll
+            for (int z = 0; z < 8; ++z) {
+                const int n = p * 2 + z / 4, col = 8 * n + 2 * sub + (z & 1);
+                const float f = float(a[z / 4][z % 4]) * scale[qr + (z & 2) * 4] * scale[64 + col] * kLowpAttnScale;
+                prob[n][z % 4] = start + col < rows ? f : -INFINITY;
+            }
+        }
+        float ps[2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            float m = -INFINITY;
+#pragma unroll
+            for (int n = 0; n < 8; ++n)
+                m = fmaxf(m, fmaxf(prob[n][2 * r], prob[n][2 * r + 1]));
+            m = fmaxf(peak[r], group4(m, false));
+            float s = 0, mx = 0;
+#pragma unroll
+            for (int n = 0; n < 16; ++n) {
+                float& f = prob[n / 2][2 * r + (n & 1)];
+                const float e = expf(f - m);
+                s += e;
+                f = e * scale[128 + 8 * (n / 2) + 2 * sub + (n & 1)];
+                mx = fmaxf(mx, fabsf(f));
+            }
+            const float alpha = expf(peak[r] - m);
+            peak[r] = m;
+            sum[r] = fmaf(sum[r], alpha, group4(s, true));
+            ps[r] = group4(mx, false) * (1.0f / 448.0f);
+            const float inv = 1.0f / fmaxf(ps[r], 1.0e-12f);
+#pragma unroll
+            for (int n = 0; n < 16; ++n) {
+                prob[n / 2][2 * r + (n & 1)] *= inv;
+                acc[n][2 * r] *= alpha;
+                acc[n][2 * r + 1] *= alpha;
+            }
+        }
+        // Each four-lane group repacks two adjacent m16n8 results into four-key E4M3 words.
+        unsigned packed[2][4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const float* a = prob[2 * j] + 2 * r;
+                const float* d = prob[2 * j + 1] + 2 * r;
+                unsigned pair = __nv_cvt_float2_to_fp8x2(make_float2(a[0], a[1]), __NV_SATFINITE, __NV_E4M3);
+                pair |= unsigned(__nv_cvt_float2_to_fp8x2(make_float2(d[0], d[1]), __NV_SATFINITE, __NV_E4M3)) << 16;
+                unsigned l = __shfl_sync(0xffffffffu, pair, (sub * 2) & 3, 4);
+                unsigned u = __shfl_sync(0xffffffffu, pair, (sub * 2 + 1) & 3, 4);
+                packed[j / 2][(j & 1) * 2 + r] = __byte_perm(l, u, sub < 2 ? 0x5410 : 0x7632);
+            }
+        }
+        unsigned vlane;
+        asm volatile("mov.u32 %0, %%laneid;" : "=r"(vlane));
+#pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            float c[2][4] = {};
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                unsigned y[4];
+                lowp_ldmatrix4(y, b + 8192 +
+                                      swizzle_64(p * 16 + (vlane & 7) + 8 * (vlane / 16), 2 * j + ((vlane >> 3) & 1)));
+                const unsigned* x = packed[j];
+                mma_e4m3(c[0], x[0], x[1], x[2], x[3], y[0], y[1]);
+                mma_e4m3(c[1], x[0], x[1], x[2], x[3], y[2], y[3]);
+            }
+#pragma unroll
+            for (int z = 0; z < 8; ++z) {
+                float& value = acc[2 * p + z / 4][z % 4];
+                value = fmaf(c[z / 4][z % 4], ps[(z >> 1) & 1], value);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int n = 0; n < 16; ++n) {
+#pragma unroll
+        for (int z = 0; z < 4; ++z) {
+            const int row = q0 + qr + 8 * (z / 2);
+            if (row < rows) {
+                const float val = acc[n][z] / sum[z / 2];
+                if (!isfinite(val) || sum[z / 2] == 0) FF_TRAP();
+                out[(static_cast<long long>(row) * heads + h) * 128 + n * 8 + 2 * sub + (z & 1)] =
+                    __float2bfloat16_rn(val);
+            }
+        }
+    }
+}
+#endif
+
+// V is [head, tile, 128, valid_keys] on sm_89 and [head, key, 128] otherwise.
 extern "C" __global__ void __maxnreg__(160) attention_lowp_d128_fp8(const int8_t* q, const float* q_scale, const int8_t* k,
                                                     const float* k_scale, const uint8_t* v, const float* v_scale,
                                                     __nv_bfloat16* out, int rows, int heads) {
@@ -735,7 +916,11 @@ extern "C" __global__ void __maxnreg__(160) attention_lowp_d128_fp8(const int8_t
         FF_TRAP();
         return;
     }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    attention_fp8_89(q, q_scale, k, k_scale, v, v_scale, out, rows, heads);
+#else
     attention_lowp<false>(q, q_scale, k, k_scale, v, v_scale, out, nullptr, nullptr, nullptr, rows, heads);
+#endif
 #else
     (void)q;
     (void)q_scale;
