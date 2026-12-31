@@ -11,8 +11,6 @@ use std::{
     cell::RefCell,
     collections::BTreeMap,
     ffi::{CStr, c_char, c_void},
-    hash::Hasher,
-    io::Read,
     sync::Arc,
 };
 
@@ -456,7 +454,7 @@ impl Blas {
             runtime: p.runtime_version,
             library: 0,
             revision: String::new(),
-            binary: binary_key()?,
+            binary: crate::backend::gpu::calibrate::binary_key()?.to_owned(),
         };
         let workspace = stream.alloc_zeros(4 * 1024 * 1024)?;
         let (
@@ -2098,19 +2096,6 @@ unsafe fn desc_attribute<T>(desc: Handle, attribute: i32, value: &T) -> Result<(
             "hipblasLtMatmulDescSetAttribute",
         )
     }
-}
-fn binary_key() -> Result<String> {
-    let mut file = std::fs::File::open(std::env::current_exe()?)?;
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    let mut bytes = [0u8; 65536];
-    loop {
-        let count = file.read(&mut bytes)?;
-        if count == 0 {
-            break;
-        }
-        hash.write(&bytes[..count]);
-    }
-    Ok(format!("hash64-{:016x}", hash.finish()))
 }
 
 impl Blas {

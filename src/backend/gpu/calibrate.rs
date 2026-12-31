@@ -33,10 +33,8 @@ use cudarc::driver::{DevicePtr, PushKernelArg, sys};
 use half::bf16;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "cuda")]
-use std::{
-    collections::hash_map::DefaultHasher, fs::File, hash::Hasher, io::Read, sync::OnceLock,
-    time::Duration,
-};
+use std::time::Duration;
+use std::{collections::hash_map::DefaultHasher, fs::File, hash::Hasher, io::Read, sync::OnceLock};
 
 use std::{
     path::{Path, PathBuf},
@@ -196,19 +194,8 @@ fn driver_release(text: &str) -> Result<String> {
         .context("NVRM version line has no NVIDIA driver release")
 }
 
-#[cfg(feature = "cuda")]
-pub(in crate::backend::gpu) fn key(ctx: &cudarc::driver::CudaContext) -> Result<CacheKey> {
-    static DRIVER: OnceLock<std::result::Result<String, String>> = OnceLock::new();
+pub(in crate::backend::gpu) fn binary_key() -> Result<&'static str> {
     static BINARY: OnceLock<std::result::Result<String, String>> = OnceLock::new();
-    let version = DRIVER
-        .get_or_init(|| {
-            std::fs::read_to_string("/proc/driver/nvidia/version")
-                .context("read NVIDIA kernel-module release")
-                .and_then(|text| driver_release(&text))
-                .map_err(|error| format!("{error:#}"))
-        })
-        .as_ref()
-        .map_err(|error| anyhow::anyhow!("{error}"))?;
     let binary_version = BINARY
         .get_or_init(|| {
             (|| -> Result<String> {
@@ -225,6 +212,21 @@ pub(in crate::backend::gpu) fn key(ctx: &cudarc::driver::CudaContext) -> Result<
                 Ok(format!("hash64-{:016x}", hash.finish()))
             })()
             .map_err(|error| format!("{error:#}"))
+        })
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    Ok(binary_version)
+}
+
+#[cfg(feature = "cuda")]
+pub(in crate::backend::gpu) fn key(ctx: &cudarc::driver::CudaContext) -> Result<CacheKey> {
+    static DRIVER: OnceLock<std::result::Result<String, String>> = OnceLock::new();
+    let version = DRIVER
+        .get_or_init(|| {
+            std::fs::read_to_string("/proc/driver/nvidia/version")
+                .context("read NVIDIA kernel-module release")
+                .and_then(|text| driver_release(&text))
+                .map_err(|error| format!("{error:#}"))
         })
         .as_ref()
         .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -249,7 +251,7 @@ pub(in crate::backend::gpu) fn key(ctx: &cudarc::driver::CudaContext) -> Result<
     Ok(CacheKey {
         device_uuid: uuid,
         driver_version: version.clone(),
-        binary_version: binary_version.clone(),
+        binary_version: binary_key()?.to_owned(),
         cublaslt_version,
     })
 }

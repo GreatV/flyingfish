@@ -614,6 +614,9 @@ pub struct VideoSession {
     text: ConditionerStage,
     last: Option<condition::Conditioned>,
     reuse_text: bool,
+    #[cfg(all(test, feature = "cuda"))]
+    pub(in crate::backend::gpu::models::minimax_h3) reader_prices:
+        Option<[crate::generate::prefill::ReaderPrice; 4]>,
     #[cfg(test)]
     pub(in crate::backend::gpu::models::minimax_h3) abort_after_conditioner: bool,
     encode: Option<(VideoEncodeStage, Blas)>,
@@ -1000,6 +1003,8 @@ impl VideoSession {
             decoder_weight_bytes(&vae_manifest),
             &options.runtime_dir,
         )?;
+        #[cfg(all(test, feature = "cuda"))]
+        let mut reader_prices = None;
         let mut later = None;
         let mut transform = prepare_transformer(
             (&device, &mut sample_blas, &mut budget),
@@ -1221,6 +1226,10 @@ impl VideoSession {
                 plan_fields.insert("supply_mapping_bytes".to_owned(), supply_mapping.into());
                 plan_fields.insert("conditioner_entry_bytes".to_owned(), entry_bytes.into());
                 eprintln!("{}", serde_json::json!({"h3_video_plan": plan_fields}));
+                #[cfg(all(test, feature = "cuda"))]
+                {
+                    reader_prices = Some(prices);
+                }
                 later = Some((
                     text,
                     stage_workers[0],
@@ -1319,6 +1328,8 @@ impl VideoSession {
             encode,
             last: None,
             reuse_text: request_count > 1,
+            #[cfg(all(test, feature = "cuda"))]
+            reader_prices,
             #[cfg(test)]
             abort_after_conditioner: false,
             text: ConditionerStage {

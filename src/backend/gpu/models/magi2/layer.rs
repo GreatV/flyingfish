@@ -269,7 +269,7 @@ impl Layer {
     }
 
     /// mHC pre-MLP mix, swiglu7 MLP, and the mHC in-place update of `state`.
-    fn mlp_half(
+    pub(super) fn mlp_half(
         &self,
         s: &Arc<CudaStream>,
         state: &mut CudaSlice<bf16>,

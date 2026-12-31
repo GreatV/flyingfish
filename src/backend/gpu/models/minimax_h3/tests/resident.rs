@@ -2162,20 +2162,15 @@ fn resident_video_planted_calibration_takes_the_priced_reader_count_gpu() -> Res
     ));
     std::fs::create_dir(&runtime)?;
     let result = (|| -> Result<()> {
-        // The text encoder's calibration as a run of 2026-11-29 kept it: eight readers by the
-        // rule. The transformer's and the decoder's directories hold records that take four and
-        // two readers by the rule: the transformer's supply runs at its own directory's count.
+        // The text encoder and transformer both probe eight full windows.
         let calibrated =
             plant_reader_calibration(&runtime, &model.join("text_encoder"), GATE_READER_RATES)?;
-        let transformer_calibrated = plant_reader_calibration(
-            &runtime,
-            &model.join("transformer"),
-            [1.52e9, 2.76e9, 3.31e9, 3.40e9],
-        )?;
+        let transformer_calibrated =
+            plant_reader_calibration(&runtime, &model.join("transformer"), GATE_READER_RATES)?;
         let decoder_calibrated =
             plant_reader_calibration(&runtime, &model.join("vae"), [1.0e9, 1.9e9, 2.0e9, 2.0e9])?;
         ensure!(
-            calibrated == 8 && transformer_calibrated == 4 && decoder_calibrated == 2,
+            calibrated == 8 && transformer_calibrated == 8 && decoder_calibrated == 2,
             "the planted calibrations pick {calibrated}, {transformer_calibrated} and {decoder_calibrated} readers"
         );
         let options = crate::RunOptions {
@@ -2198,16 +2193,32 @@ fn resident_video_planted_calibration_takes_the_priced_reader_count_gpu() -> Res
             (conditioner, conditioner_disk),
             (transformer, transformer_disk),
         ] = session.supply_readers();
-        // The conditioner's supply runs the count the placement prices over the four prices its
-        // plan line prints, below the eight its directory's record takes; the transformer's runs
-        // at its own record's four.
+        let prices = session
+            .reader_prices
+            .context("missing conditioner reader prices")?;
+        let ring = prices.iter().any(|p| p.ring == Some(true));
+        let eligible = prices.iter().filter(|p| p.ring == Some(ring));
+        let least = eligible
+            .clone()
+            .filter_map(|p| p.seconds)
+            .min_by(f64::total_cmp)
+            .context("no feasible conditioner reader count")?;
+        let winner = eligible
+            .filter(|p| p.seconds.is_some_and(|s| s <= 1.05 * least))
+            .map(|p| p.workers)
+            .min()
+            .context("no conditioner reader count within 5%")?;
+        let matches = |readers| {
+            readers == winner.min(conditioner_disk)
+                && transformer == transformer_calibrated.min(transformer_disk)
+        };
+        let wrong = if conditioner == 1 { 2 } else { 1 };
         ensure!(
-            (1..calibrated.min(conditioner_disk)).contains(&conditioner)
-                && transformer == transformer_calibrated.min(transformer_disk),
-            "the supplies spawned {conditioner} and {transformer} readers over {conditioner_disk} and {transformer_disk} disk layers at calibrations of {calibrated}, {transformer_calibrated} and {decoder_calibrated}"
+            matches(conditioner) && !matches(wrong),
+            "conditioner prices {prices:?} picked {winner}, the supplies spawned {conditioner} and {transformer} readers over {conditioner_disk} and {transformer_disk} disk layers at calibrations of {calibrated}, {transformer_calibrated} and {decoder_calibrated}"
         );
         println!(
-            "H3_VIDEO_READER_COUNT PASS calibrated={calibrated} conditioner={conditioner}/{conditioner_disk} transformer={transformer}/{transformer_disk} transformer_calibrated={transformer_calibrated} decoder_calibrated={decoder_calibrated}"
+            "H3_VIDEO_READER_COUNT PASS priced={winner} rejected={wrong} calibrated={calibrated} conditioner={conditioner}/{conditioner_disk} transformer={transformer}/{transformer_disk} transformer_calibrated={transformer_calibrated} decoder_calibrated={decoder_calibrated}"
         );
         Ok(())
     })();

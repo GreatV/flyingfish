@@ -31,10 +31,10 @@ impl StageRatesRead {
 }
 
 /// The rate each priced stage is priced at, measured on the files that stage loads at the reader
-/// count its directory's calibration gives: one probe a stage, its windows spread over the leaf
+/// count its disk probe gives: one probe a stage, its windows spread over the leaf
 /// drives behind the directory's device. The first stage is probed at `workers` and at every
 /// reader count too: the second array is its rate at each, in [`READER_COUNTS`] order. The third
-/// array holds each stage directory's reader-count calibration; the second stage also scores its
+/// array holds each stage's reader-count calibration; the second stage also scores its
 /// streamed layers.
 pub(super) fn stage_read_rates(
     (runtime, workers): (&Path, usize),
