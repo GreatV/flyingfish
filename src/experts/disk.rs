@@ -834,6 +834,8 @@ unsafe impl Send for FillJob {}
 
 enum ReadCmd {
     Fill(FillJob),
+    #[cfg(feature = "cuda")]
+    Layer(Box<dyn FnOnce() + Send>),
     Stop,
 }
 
@@ -921,6 +923,8 @@ fn reader_loop(
     while let Ok(job) = rx.recv() {
         match job {
             ReadCmd::Stop => break,
+            #[cfg(feature = "cuda")]
+            ReadCmd::Layer(read) => read(),
             ReadCmd::Fill(fill) => {
                 #[cfg(all(test, feature = "cuda"))]
                 READ_CENSUS.with(|records| {
@@ -1646,6 +1650,22 @@ impl DiskReader {
             return Err(error);
         }
         u32::try_from(slot).context("disk ring slot exceeds u32")
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn enqueue_layer<T: Send + 'static>(
+        &self,
+        sequence: usize,
+        read: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<mpsc::Receiver<Result<T>>> {
+        let (tx, rx) = mpsc::channel();
+        let job = ReadCmd::Layer(Box::new(move || {
+            let _ = tx.send(read());
+        }));
+        self.pool.txs[sequence % self.pool.txs.len()]
+            .send(job)
+            .map_err(|_| anyhow::anyhow!("layer reader stopped"))?;
+        Ok(rx)
     }
 
     /// Each scan owns one outstanding job per claimed ring slot.

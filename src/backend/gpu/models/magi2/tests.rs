@@ -338,7 +338,7 @@ fn forward_bytes_and_streamed_reservation_match_official_spec() -> Result<()> {
         let keep = forward_reservation_bytes(&spec, page, rows, stream, 64)?;
         assert_eq!(
             full.0 - keep,
-            (768 << 20) + if unified { 0 } else { 2 * page }
+            (768 << 20) + if unified { 0 } else { 2 * page } + map(2, budget.largest(&spec))
         );
         assert_eq!(budget.select(&spec, rows, full)?.0, 64);
         let limit = budget.select(&spec, rows, (full.0 + 101, full.1 + 17))?.1;
@@ -943,11 +943,21 @@ fn streamed_weights_match_the_resident_weights() -> Result<()> {
     let mut pass = true;
     for layer in [0, moe] {
         let reference = resident(layer)?;
-        for placement in [Placement::Pinned, Placement::Mapped] {
+        for placement in [Placement::Pinned, Placement::Disk] {
             let l = Layer::load(rt.clone(), source, &dir, (layer, placement))?;
+            let data = if let Home::Disk(files) = &l.home {
+                let (budget, _) = SupplyBudget::detect(&rt.device, &dir)?;
+                Some(Layer::read_tables(
+                    files,
+                    pinned_zeros(&rt.device.ctx, budget.buffer(&spec, layer))?,
+                    rt.half,
+                )?)
+            } else {
+                None
+            };
             let w = l
                 .streamed(
-                    (&spec, &checkpoint),
+                    &spec,
                     &s,
                     Arena::new(
                         &s,
@@ -955,6 +965,7 @@ fn streamed_weights_match_the_resident_weights() -> Result<()> {
                         1,
                         align(spec.heads * 4) + streamed_layer_bytes(&spec, layer, ALIGN),
                     )?,
+                    data.as_ref(),
                 )?
                 .context("streamed weights")?;
             s.synchronize()?;
@@ -1224,9 +1235,15 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
         let stream = streamed_pair_bytes(&spec, &vec![true; spec.layers]);
         let keep =
             forward_reservation_bytes(&spec, page, [v_rows, a_rows, t_rows], stream, pool.width)?;
-        for layer in Rc::get_mut(&mut pool.layers).unwrap() {
-            layer.home = Home::Mapped;
-        }
+        pool.layers = Rc::new(
+            (0..spec.layers)
+                .map(|i| model.load(i, Placement::Disk))
+                .collect::<Result<_>>()?,
+        );
+        let (budget, _) = SupplyBudget::detect(&model.rt.device, &model.dir)?;
+        pool.buffers = (0..2)
+            .map(|_| pinned_zeros(&model.rt.device.ctx, budget.largest(&spec)))
+            .collect::<Result<_>>()?;
         replan(&mut pool);
         let device = &model.rt.device;
         device.stream.synchronize()?;
