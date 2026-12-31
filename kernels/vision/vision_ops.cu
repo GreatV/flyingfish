@@ -2841,18 +2841,114 @@ extern "C" __global__ void sparse_grid_world_f32(
 #endif
 // Volume im2col with explicit time kernel kt and spatial kernel k (odd), zero padding k / 2 in
 // height and width and kt / 2 in depth; output rows first..first+rows of [depth*height*width],
-// columns in weight [out, channels, kt, k, k] order. BF16.
+// columns in weight [out, channels, kt, k, k] order. Requires channels % 8 == 0, kt*k*k <= 27,
+// 16-byte aligned x/a. Raw 16-bit copy (BF16 on sm80+, FP16 on sm75).
 extern "C" __global__ void conv3d_im2col_kt_bf16(
     const __nv_bfloat16* x, __nv_bfloat16* a, uint32_t channels, uint32_t depth, uint32_t height,
     uint32_t width, uint32_t kt, uint32_t k, uint64_t first, uint32_t rows) {
-    frame_im2col(x,a,channels,height,width,width,kt,k,1,k/2,first,rows,0u,depth,true);
+    if (!vision_flat_launch() || !x || !a || !channels || (channels & 7u) || !depth || !height ||
+        !width || !kt || !k || !(k & 1u) || uint64_t(kt) * k * k > 27u ||
+        first + rows > uint64_t(depth) * height * width ||
+        (reinterpret_cast<uintptr_t>(x) & 15u) || (reinterpret_cast<uintptr_t>(a) & 15u)) {
+        __trap();
+        return;
+    }
+    const uint32_t taps = k * k, frame_cols = kt * taps, pad_s = k / 2, pad_t = kt / 2;
+    const uint64_t hw = uint64_t(height) * width, cols = uint64_t(channels) * frame_cols;
+    const uint16_t* src_u16 = reinterpret_cast<const uint16_t*>(x);
+    uint16_t* dst_u16 = reinterpret_cast<uint16_t*>(a);
+    __shared__ uint64_t src_pix[27];
+    // +1 stride avoids 32-bank conflicts during column-wise transpose reads.
+    __shared__ uint16_t tile[27][65];
+    for (uint32_t r = blockIdx.x; r < rows; r += gridDim.x) {
+        if (threadIdx.x < frame_cols) {
+            const uint64_t p = first + r;
+            const int oz = int(p / hw);
+            const uint32_t rem_p = uint32_t(p - uint64_t(oz) * hw);
+            const int oy = int(rem_p / width), ox = int(rem_p - uint32_t(oy) * width);
+            const uint32_t dt = threadIdx.x / taps, j = threadIdx.x - dt * taps;
+            const int iz = oz + int(dt) - int(pad_t);
+            const int iy = oy + int(j / k) - int(pad_s);
+            const int ix = ox + int(j % k) - int(pad_s);
+            src_pix[threadIdx.x] =
+                (iz >= 0 && iz < int(depth) && iy >= 0 && iy < int(height) && ix >= 0 && ix < int(width))
+                    ? ((uint64_t(iz) * height + uint64_t(iy)) * width + uint64_t(ix))
+                    : ~uint64_t(0);
+        }
+        __syncthreads();
+        for (uint32_t c0 = 0; c0 < channels; c0 += 64u) {
+            const uint32_t ct = (channels - c0 < 64u) ? (channels - c0) : 64u;
+            const uint32_t c_vecs = ct >> 3, n_vecs = frame_cols * c_vecs;
+            if (threadIdx.x < n_vecs) {
+                const uint32_t tap = threadIdx.x / c_vecs, v = threadIdx.x - tap * c_vecs;
+                const uint64_t pix = src_pix[tap];
+                uint4 q = make_uint4(0u, 0u, 0u, 0u);
+                if (pix != ~uint64_t(0)) {
+                    q = *reinterpret_cast<const uint4*>(src_u16 + pix * channels + c0 + (v << 3));
+                }
+                uint16_t* row_sm = &tile[tap][v << 3];
+                row_sm[0] = uint16_t(q.x & 0xffffu);
+                row_sm[1] = uint16_t(q.x >> 16);
+                row_sm[2] = uint16_t(q.y & 0xffffu);
+                row_sm[3] = uint16_t(q.y >> 16);
+                row_sm[4] = uint16_t(q.z & 0xffffu);
+                row_sm[5] = uint16_t(q.z >> 16);
+                row_sm[6] = uint16_t(q.w & 0xffffu);
+                row_sm[7] = uint16_t(q.w >> 16);
+            }
+            __syncthreads();
+            if (threadIdx.x < n_vecs) {
+                const uint32_t base = threadIdx.x << 3;
+                uint32_t c = base / frame_cols, t = base - c * frame_cols;
+                uint16_t out[8];
+                #pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    out[u] = tile[t][c];
+                    if (++t == frame_cols) { t = 0; ++c; }
+                }
+                const uint4 wv = make_uint4(
+                    uint32_t(out[0]) | (uint32_t(out[1]) << 16),
+                    uint32_t(out[2]) | (uint32_t(out[3]) << 16),
+                    uint32_t(out[4]) | (uint32_t(out[5]) << 16),
+                    uint32_t(out[6]) | (uint32_t(out[7]) << 16));
+                *reinterpret_cast<uint4*>(dst_u16 + uint64_t(r) * cols + uint64_t(c0) * frame_cols + base) = wv;
+            }
+            __syncthreads();
+        }
+    }
 }
 
-// unpatchify with column ((c * pt + t % pt) * p + x % p) * p + y % p. BF16.
-extern "C" __global__ void unpatchify_width_major_bf16(
-    const __nv_bfloat16* rows, __nv_bfloat16* pixels, uint32_t frames, uint32_t height,
-    uint32_t width, uint32_t channels, uint32_t pt, uint32_t p) {
-    unpatchify<__nv_bfloat16, true>(rows, pixels, frames, height, width, channels, pt, p);
+// Width-major unpatchify (pt=1, channels=3) cropped to [t0..t0+keep_t, y0..y0+keep_h, x0..x0+keep_w],
+// quantized to interleaved RGB8 [keep_t, keep_h, keep_w, 3]; latches nonfinite on NaN/Inf.
+extern "C" __global__ void unpatchify_rgb8_width_major_bf16(
+    const __nv_bfloat16* rows, uint8_t* rgb, uint32_t* nonfinite, uint32_t frames, uint32_t height,
+    uint32_t width, uint32_t p, uint32_t t0, uint32_t keep_t, uint32_t y0, uint32_t keep_h,
+    uint32_t x0, uint32_t keep_w) {
+    if (!vision_flat_launch() || !rows || !rgb || !nonfinite || !frames || !height || !width ||
+        !p || uint64_t(t0) + keep_t > frames || uint64_t(y0) + keep_h > uint64_t(height) * p ||
+        uint64_t(x0) + keep_w > uint64_t(width) * p) { __trap(); return; }
+    const uint64_t row_cols = uint64_t(3) * p * p;
+    const uint64_t count = uint64_t(keep_t) * keep_h * keep_w * 3;
+    for (uint64_t i = uint64_t(blockIdx.x) * 256 + threadIdx.x; i < count;
+         i += uint64_t(gridDim.x) * 256) {
+        const uint32_t c = uint32_t(i % 3);
+        const uint64_t pix = i / 3;
+        const uint32_t ox = x0 + uint32_t(pix % keep_w);
+        const uint64_t py = pix / keep_w;
+        const uint32_t oy = y0 + uint32_t(py % keep_h);
+        const uint32_t ot = t0 + uint32_t(py / keep_h);
+        const uint64_t token = (uint64_t(ot) * height + (oy / p)) * width + (ox / p);
+        const uint64_t column = (uint64_t(c) * p + (ox % p)) * p + (oy % p);
+        const float v = __bfloat162float(rows[token * row_cols + column]);
+        if (!isfinite(v)) {
+            atomicOr(nonfinite, 1u);
+            rgb[i] = 0;
+            continue;
+        }
+        const float shifted = fmul_fadd_rn(v, 0.5f, 0.5f);
+        const float clamped = shifted < 0.0f ? 0.0f : (shifted > 1.0f ? 1.0f : shifted);
+        rgb[i] = uint8_t(fmul_fadd_rn(clamped, 255.0f, 0.0f));
+    }
 }
 
 // y [rows, n] BF16 = round(round(x + bias[c]) + residual) in FP32 steps; x [rows, n] FP32, bias
