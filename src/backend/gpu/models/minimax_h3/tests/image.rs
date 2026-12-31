@@ -8,9 +8,10 @@ fn image_adaln_ring_and_conditioner_handoff() -> Result<()> {
     let device = Device::new(0)?;
     let dir = model.join("text_encoder");
     let text = crate::model_spec::ModelSpec::read(&dir)?;
+    let layers = if device.unified_pool()? { 6 } else { 4 };
     let manifest = MappedCheckpoint::open_component(&dir, "model")?
-        .minimax_h3_conditioner_manifest(&text, 4)?;
-    let (sizes, _) = Conditioner::layer_sizes(&manifest, 4)?;
+        .minimax_h3_conditioner_manifest(&text, layers)?;
+    let (sizes, largest) = Conditioner::layer_sizes(&manifest, layers)?;
     for extra in [false, true] {
         let mut budget = H3Budget::sample(&device)?;
         if extra
@@ -20,11 +21,15 @@ fn image_adaln_ring_and_conditioner_handoff() -> Result<()> {
         {
             continue;
         }
-        budget.device_remaining = budget.device_remaining.min(3 * sizes[0] + (128 << 20));
+        let mut cap = 3 * sizes[0] + (128 << 20);
+        if budget.unified_pool {
+            cap += budget_fill::pinned_host_reserve(2, sizes[0], largest)?;
+        }
+        budget.device_remaining = budget.device_remaining.min(cap);
         let enc = Conditioner::new(
             (&device, &mut budget),
             &text,
-            (4, 7, 0),
+            (layers, 7, 0),
             Source::new(&dir, &manifest, device.info.arch.fp16_stored_half()),
             Placement::Derived,
             1,
