@@ -141,6 +141,15 @@ fn sink_attention_reference(
     out
 }
 
+fn sink_input(value: bf16, fp16: bool) -> bf16 {
+    if !fp16 {
+        return value;
+    }
+    let stored = half::f16::from_f32(value.to_f32());
+    assert_eq!(stored.to_f32(), value.to_f32(), "inexact FP16 sink input");
+    bf16::from_bits(stored.to_bits())
+}
+
 /// Runs the bidirectional D128 prefill with F32 sinks on BF16-rounded q, k, v.
 fn sink_attention_candidate(
     device: &Device,
@@ -149,13 +158,15 @@ fn sink_attention_candidate(
     (keys, heads, kv_heads, dim): (usize, usize, usize, usize),
 ) -> Result<Vec<f64>> {
     let s = &device.stream;
-    let token_major: Vec<bf16> = q.iter().map(|&x| bf16::from_f64(x)).collect();
+    let fp16 = device.info.arch.fp16_stored_half();
+    let pack = |x| sink_input(bf16::from_f64(x), fp16);
+    let token_major: Vec<bf16> = q.iter().copied().map(pack).collect();
     let head_major = |x: &[f64]| -> Vec<bf16> {
         let mut out = vec![bf16::ZERO; keys * kv_heads * dim];
         for t in 0..keys {
             for h in 0..kv_heads {
                 for d in 0..dim {
-                    out[(h * keys + t) * dim + d] = bf16::from_f64(x[(t * kv_heads + h) * dim + d]);
+                    out[(h * keys + t) * dim + d] = pack(x[(t * kv_heads + h) * dim + d]);
                 }
             }
         }
@@ -166,7 +177,8 @@ fn sink_attention_candidate(
     let v_dev = s.clone_htod(&head_major(v))?;
     let sinks_dev = s.clone_htod(sinks)?;
     let mut out = s.alloc_zeros::<bf16>(keys * heads * dim)?;
-    let mut flash = Flash::new(s.clone(), keys, heads, kv_heads, dim)?;
+    let mut flash =
+        Flash::new(s.clone(), keys, heads, kv_heads, dim)?.with_full_single_probability()?;
     flash.run_masked(Query {
         q: &q_dev,
         q_row_stride: heads * dim,
@@ -188,7 +200,14 @@ fn sink_attention_candidate(
         image_blocks: None,
     })?;
     flash.apply_sinks_f32(&sinks_dev, (&mut out, 0), keys, heads)?;
-    Ok(s.clone_dtoh(&out)?.into_iter().map(f64::from).collect())
+    let unpack = |v: bf16| {
+        if fp16 {
+            f64::from(half::f16::from_bits(v.to_bits()))
+        } else {
+            f64::from(v)
+        }
+    };
+    Ok(s.clone_dtoh(&out)?.into_iter().map(unpack).collect())
 }
 
 #[test]
@@ -204,11 +223,27 @@ fn magi2_attention_sink_matches_the_definition() -> Result<()> {
         ensure!(shape.len() == 3, "{key}: attn_q is not [keys, heads, dim]");
         let (keys, heads, dim) = (shape[0], shape[1], shape[2]);
         let kv_heads = tensors.tensor("attn_k")?.shape()[1];
-        let (q, k, v) = (
+        let (mut q, mut k, mut v) = (
             values(&tensors, "attn_q")?,
             values(&tensors, "attn_k")?,
             values(&tensors, "attn_v")?,
         );
+        if device.info.arch.fp16_stored_half() {
+            let mut changed = 0;
+            let mut max_delta = 0.0_f32;
+            for x in q.iter_mut().chain(&mut k).chain(&mut v) {
+                let rounded = bf16::from_f64(*x).to_f32();
+                let stored = half::f16::from_f32(rounded).to_f32();
+                if stored != rounded {
+                    let normal = half::f16::MIN_POSITIVE.to_f32();
+                    assert!(x.abs() < f64::from(normal) && rounded.abs() < normal);
+                    max_delta = max_delta.max((stored - rounded).abs());
+                    changed += 1;
+                    *x = f64::from(stored);
+                }
+            }
+            println!("SINK_FP16 keys={keys} changed={changed} max_delta={max_delta:e}");
+        }
         let sinks = values(&tensors, "attn_sinks")?;
         ensure!(
             sinks.len() == heads,
@@ -764,13 +799,14 @@ fn sink_attention_at_a_row_offset_matches_row_zero() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let (keys, heads, kv_heads, dim, row0) = (37usize, 64usize, 8usize, 128usize, 5usize);
     let device = Device::new(0)?;
+    let fp16 = device.info.arch.fp16_stored_half();
     let s = &device.stream;
     let mut state = 0x9e37_79b9u32;
     let mut values = |n: usize| -> Vec<bf16> {
         (0..n)
             .map(|_| {
                 state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                bf16::from_f32(((state >> 24) as f32 - 128.0) / 64.0)
+                sink_input(bf16::from_f32(((state >> 24) as f32 - 128.0) / 64.0), fp16)
             })
             .collect()
     };
@@ -781,10 +817,11 @@ fn sink_attention_at_a_row_offset_matches_row_zero() -> Result<()> {
     );
     let sinks_host: Vec<f32> = (0..heads).map(|h| (h as f32 - 32.0) * 0.08).collect();
     let sinks = s.clone_htod(&sinks_host)?;
-    let sentinel = bf16::from_f32(-3.0);
+    let sentinel = sink_input(bf16::from_f32(-3.0), fp16);
     let run = |row0: usize| -> Result<Vec<bf16>> {
         let mut out = s.clone_htod(&vec![sentinel; (row0 + keys) * heads * dim])?;
-        let mut flash = Flash::new(s.clone(), keys, heads, kv_heads, dim)?;
+        let mut flash =
+            Flash::new(s.clone(), keys, heads, kv_heads, dim)?.with_full_single_probability()?;
         flash.run_masked_with_offsets(
             Query {
                 q: &q,
