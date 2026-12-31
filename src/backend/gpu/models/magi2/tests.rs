@@ -1672,31 +1672,33 @@ fn magi2_mhc_fp16_store_fault_detected_gpu() -> Result<()> {
             [rows, mult, hidden],
             [u64::from(mult * hidden), u64::from(hidden), 1],
         )?);
-        rt.mhc.update(
-            &s,
-            view(&sub_dev, &s, 0, [rows, hidden], [u64::from(hidden), 1])?,
-            view(
-                &res_dev,
+        let verdict = rt
+            .mhc
+            .update(
                 &s,
-                0,
-                [rows, mult, hidden],
-                [u64::from(mult * hidden), u64::from(hidden), 1],
-            )?,
-            HcUpdate {
-                post: view(&post_dev, &s, 0, [rows, mult], [u64::from(mult), 1])?,
-                comb: view(
-                    &comb_dev,
+                view(&sub_dev, &s, 0, [rows, hidden], [u64::from(hidden), 1])?,
+                view(
+                    &res_dev,
                     &s,
                     0,
-                    [rows, mult, mult],
-                    [u64::from(mult * mult), u64::from(mult), 1],
+                    [rows, mult, hidden],
+                    [u64::from(mult * hidden), u64::from(hidden), 1],
                 )?,
-                rounding: HcRounding::Fp32,
-                orientation: HcCombOrientation::Plain,
-            },
-            &mut out_view,
-        )?;
-        let verdict = rt.finish_faults(&s, "MAGI-2 mhc fault gate");
+                HcUpdate {
+                    post: view(&post_dev, &s, 0, [rows, mult], [u64::from(mult), 1])?,
+                    comb: view(
+                        &comb_dev,
+                        &s,
+                        0,
+                        [rows, mult, mult],
+                        [u64::from(mult * mult), u64::from(mult), 1],
+                    )?,
+                    rounding: HcRounding::Fp32,
+                    orientation: HcCombOrientation::Plain,
+                },
+                &mut out_view,
+            )
+            .and_then(|()| rt.finish_faults(&s, "MAGI-2 mhc fault gate"));
         s.synchronize()?;
         let out = rt.widen(&s.clone_dtoh(&out_dev)?);
         Ok((verdict, out))
@@ -1712,7 +1714,7 @@ fn magi2_mhc_fp16_store_fault_detected_gpu() -> Result<()> {
     if rt.half {
         let err = over_verdict.expect_err("sm75 mhc_update FP16 store overflow went undetected");
         ensure!(
-            format!("{err:#}").contains("mhc"),
+            format!("{err:#}").to_ascii_lowercase().contains("mhc"),
             "sm75 overflow error did not name mhc module: {err:#}"
         );
     } else {
