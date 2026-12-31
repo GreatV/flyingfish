@@ -154,6 +154,12 @@ fn check_fit_budget_pins_exact_and_minus_one_byte_boundaries() -> Result<()> {
                 let expected_vram =
                     super::super::forward_reservation_bytes(&spec, budget.page, rows, streamed, 1)?
                         + (34 << 20)
+                        + crate::generate::prefill::pinned_mapping_bytes(
+                            2,
+                            budget.largest(&spec),
+                            budget.page,
+                            false,
+                        )
                         + adapters
                         + budget.device_reserve;
                 assert_eq!(vram, expected_vram);
@@ -162,6 +168,8 @@ fn check_fit_budget_pins_exact_and_minus_one_byte_boundaries() -> Result<()> {
                     * ((2 + 96 + 64) * rows.iter().sum::<usize>()
                         + 3 * (48 * rows[0] + 64 * rows[1]));
                 let min_host = 3 * (ring + crate::generate::prefill::pinned_host_overhead(ring))
+                    + 2 * (budget.largest(&spec)
+                        + crate::generate::prefill::pinned_host_overhead(budget.largest(&spec)))
                     + future
                     + budget.host_reserve;
                 let available = (vram - adapters, min_host);

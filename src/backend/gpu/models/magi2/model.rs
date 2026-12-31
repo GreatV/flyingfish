@@ -80,119 +80,85 @@ impl Layer {
         )
     }
 
-    /// Non-expert weights of layer `layer` as the device holds them, by name: FP16 below sm80
-    /// when `half`, F32 norms/gates/sinks/mHC/routers and unit mHC scale `[1, 1, 1]`.
-    fn host_tables(
+    pub(super) fn read_tables(
+        files: &LayerFiles,
+        mut bytes: PinnedHostSlice<u8>,
         half: bool,
-        (spec, checkpoint): (&Magi2Spec, &MappedCheckpoint),
-        layer: usize,
-    ) -> Result<Vec<(String, Vec<u8>)>> {
-        let is_moe = spec.moe.layers.contains(&layer);
-        let p = format!("block.layers.{layer}");
-        let bytes = |name: &str| -> Result<Vec<u8>> {
-            Ok(checkpoint.tensor(&format!("{p}.{name}"))?.data().to_vec())
-        };
-        let f32_bytes =
-            |values: &[f32]| -> Vec<u8> { values.iter().flat_map(|v| v.to_le_bytes()).collect() };
-        let mut tables = Vec::new();
-        let mut f32_names = vec![
-            "attention.pre_norm.weight",
-            "attention.linear_g.weight",
-            "attention.q_norm.weight",
-            "attention.k_norm.weight",
-            "attention.sinks",
-            "mlp.pre_norm.weight",
-            "mhc_attn.proj.weight",
-            "mhc_attn.bias",
-            "mhc_mlp.proj.weight",
-            "mhc_mlp.bias",
-        ];
-        let mut b16_names = vec![
-            "attention.linear_qkv.weight",
-            "attention.linear_proj.weight",
-        ];
-        if is_moe {
-            f32_names.extend([
-                "mlp.moe_mlp.router.weight",
-                "mlp.moe_mlp.router.expert_bias",
-            ]);
-            b16_names.extend([
-                "mlp.split_linear.weight",
-                "mlp.merge_linear.weight",
-                "mlp.shared_gate_up_proj.weight",
-                "mlp.shared_down_proj.weight",
-                "mlp.modality_gate_up_proj.weight",
-                "mlp.modality_down_proj.weight",
-            ]);
-        } else {
-            b16_names.extend(["mlp.gate_up_proj.weight", "mlp.down_proj.weight"]);
-        }
-        for name in f32_names {
-            tables.push((name.to_string(), f32_bytes(&f32s(&bytes(name)?))));
-        }
-        for name in b16_names {
-            let mut table = bf16s(&bytes(name)?);
-            if half {
-                crate::format::tensors::bf16_table_to_runtime_half(
-                    &format!("{p}.{name}"),
-                    &mut table,
-                )?;
+    ) -> Result<HostLayer> {
+        let dst = bytes.as_mut_slice()?;
+        let mut spans = Vec::with_capacity(files.len() + 1);
+        let mut end = 0;
+        for (name, t, file) in files {
+            let align = file.alignment as usize;
+            let at = t.file_offset(name, 0, t.bytes)?;
+            ensure!(
+                file.file_len().saturating_sub(at) >= t.bytes as u64,
+                "{}: {name} extends past EOF",
+                t.shard
+            );
+            let head = (at % file.alignment) as usize;
+            let begin = at - head as u64;
+            let base = end + dst[end..].as_ptr().align_offset(align);
+            let width = (head + t.bytes).next_multiple_of(align);
+            let window = dst
+                .get_mut(base..base + width)
+                .context("layer read exceeds pinned buffer")?;
+            for (i, chunk) in window.chunks_mut(READ_SPAN_BYTES).enumerate() {
+                let offset = begin + (i * READ_SPAN_BYTES) as u64;
+                let len = (chunk.len() as u64).min(file.file_len().saturating_sub(offset));
+                file.read_direct(offset, len, chunk)
+                    .with_context(|| format!("{}: {name}", t.shard))?;
             }
-            tables.push((
-                name.to_string(),
-                table
-                    .iter()
-                    .flat_map(|v| v.to_bits().to_le_bytes())
-                    .collect(),
-            ));
+            let start = base + head;
+            end = start + t.bytes;
+            crate::format::tensors::convert_loaded_weight(
+                name,
+                t.dtype,
+                &mut dst[start..end],
+                half,
+            )?;
+            spans.push((name.clone(), start, t.bytes));
         }
-        tables.push(("mhc.scale".to_string(), f32_bytes(&[1.0f32; 3])));
-        Ok(tables)
+        dst.get_mut(end..end + 12)
+            .context("no layer scale space")?
+            .copy_from_slice(&[1.0f32.to_le_bytes(); 3].concat());
+        spans.push(("mhc.scale".to_string(), end, 12));
+        Ok(HostLayer { bytes, spans })
     }
 
     pub(super) fn resident(&self) -> Option<&Weights> {
         match &self.home {
             Home::Device(w) => Some(w.as_ref()),
-            Home::Pinned(..) | Home::Mapped => None,
+            Home::Pinned(_) | Home::Disk(_) => None,
         }
     }
 
     pub(super) fn streamed(
         &self,
-        source: (&Magi2Spec, &MappedCheckpoint),
+        spec: &Magi2Spec,
         s: &Arc<CudaStream>,
         arena: Arena,
+        staged: Option<&HostLayer>,
     ) -> Result<Option<Weights>> {
-        let spec = source.0;
-        match &self.home {
-            Home::Device(_) => Ok(None),
-            Home::Pinned(host, spans) => {
-                let host = host.as_slice()?;
-                let lookup = |name: &str| -> Result<&[u8]> {
-                    let &(_, at, len) = spans
-                        .iter()
-                        .find(|(n, _, _)| n == name)
-                        .with_context(|| format!("no pinned table {name}"))?;
-                    Ok(&host[at..at + len])
-                };
-                Ok(Some(Self::upload_weights(
-                    spec,
-                    self.index,
-                    &lookup,
-                    s,
-                    Some(arena),
-                )?))
-            }
-            Home::Mapped => {
-                let tables = Self::host_tables(self.rt.half, source, self.index)?;
-                let lookup = |name: &str| table_named(&tables, name);
-                let upload = Self::upload_weights(spec, self.index, &lookup, s, Some(arena));
-                let sync = s.synchronize();
-                let weights = upload?;
-                sync?;
-                Ok(Some(weights))
-            }
+        let data = match &self.home {
+            Home::Device(_) => return Ok(None),
+            Home::Pinned(data) => data,
+            Home::Disk(_) => staged.context("missing prefetched layer")?,
+        };
+        let host = data.bytes.as_slice()?;
+        let lookup = |name: &str| -> Result<&[u8]> {
+            let &(_, at, len) = data
+                .spans
+                .iter()
+                .find(|(n, _, _)| n == name)
+                .with_context(|| format!("no pinned table {name}"))?;
+            Ok(&host[at..at + len])
+        };
+        let upload = Self::upload_weights(spec, self.index, &lookup, s, Some(arena));
+        if staged.is_some() {
+            s.synchronize()?;
         }
+        Ok(Some(upload?))
     }
 
     fn upload_weights<'t>(
@@ -292,7 +258,16 @@ impl Layer {
         let p = format!("block.layers.{layer}");
         let home = match placement {
             Placement::Device => {
-                let tables = Self::host_tables(rt.half, (spec, checkpoint), layer)?;
+                let mut tables = Vec::new();
+                for (name, t) in layer_tables(manifest, layer) {
+                    let key = format!("{p}.{name}");
+                    let mut data = checkpoint.tensor(&key)?.data().to_vec();
+                    crate::format::tensors::convert_loaded_weight(
+                        &key, t.dtype, &mut data, rt.half,
+                    )?;
+                    tables.push((name.to_owned(), data));
+                }
+                tables.push(("mhc.scale".to_string(), [1.0f32.to_le_bytes(); 3].concat()));
                 let s = &rt.device.stream;
                 let lookup = |name: &str| table_named(&tables, name);
                 let upload = Self::upload_weights(spec, layer, &lookup, s, None);
@@ -302,19 +277,37 @@ impl Layer {
                 Home::Device(Box::new(weights))
             }
             Placement::Pinned => {
-                let tables = Self::host_tables(rt.half, (spec, checkpoint), layer)?;
-                let total = tables.iter().map(|(_, t)| t.len()).sum();
-                let mut host = pinned_zeros::<u8>(&rt.device.ctx, total)?;
-                let (mut spans, mut at) = (Vec::with_capacity(tables.len()), 0);
-                let view = host.as_mut_slice()?;
-                for (name, table) in tables {
-                    view[at..at + table.len()].copy_from_slice(&table);
-                    spans.push((name, at, table.len()));
-                    at += table.len();
+                let size = layer_weight_bytes(manifest, layer) + 12;
+                let mut bytes = pinned_zeros(&rt.device.ctx, size)?;
+                let dst = bytes.as_mut_slice()?;
+                let mut spans = Vec::new();
+                let mut at = 0;
+                for (name, t) in layer_tables(manifest, layer) {
+                    let key = format!("{p}.{name}");
+                    let part = &mut dst[at..at + t.bytes];
+                    part.copy_from_slice(checkpoint.tensor(&key)?.data());
+                    crate::format::tensors::convert_loaded_weight(&key, t.dtype, part, rt.half)?;
+                    spans.push((name.to_owned(), at, t.bytes));
+                    at += t.bytes;
                 }
-                Home::Pinned(host, spans)
+                dst[at..].copy_from_slice(&[1.0f32.to_le_bytes(); 3].concat());
+                spans.push(("mhc.scale".to_string(), at, 12));
+                Home::Pinned(HostLayer { bytes, spans })
             }
-            Placement::Mapped => Home::Mapped,
+            Placement::Disk => {
+                let mut shards = std::collections::BTreeMap::new();
+                let mut files = Vec::new();
+                for (name, t) in layer_tables(manifest, layer) {
+                    if !shards.contains_key(&t.shard) {
+                        shards.insert(
+                            &t.shard,
+                            Arc::new(SpanReader::open(&dir.join(&t.shard), true)?),
+                        );
+                    }
+                    files.push((name.to_owned(), t.clone(), shards[&t.shard].clone()));
+                }
+                Home::Disk(Arc::new(files))
+            }
         };
         let moe = &spec.moe;
         ensure!(
@@ -617,6 +610,30 @@ impl Model {
         trace_memory(device, "pre_adapter", None)?;
         let mut arena = Arena::new(&s, WorkShape::of(spec), start, bytes)
             .with_context(|| format!("MAGI-2 forward workspace {bytes} bytes"))?;
+        let mut disks = layers
+            .iter()
+            .filter_map(|l| match &l.home {
+                Home::Disk(files) => Some((l.index, files.clone())),
+                _ => None,
+            })
+            .enumerate();
+        let mut queue = VecDeque::new();
+        let half = self.rt.half;
+        let mut submit = |pool: &mut ExpertPool, buffer, queue: &mut VecDeque<_>| -> Result<()> {
+            if let Some((seq, (i, files))) = disks.next() {
+                let read = pool
+                    .reader
+                    .disk
+                    .enqueue_layer(seq, move || Layer::read_tables(&files, buffer, half))?;
+                queue.push_back((i, read));
+            } else {
+                pool.buffers.push(buffer);
+            }
+            Ok(())
+        };
+        for buffer in std::mem::take(&mut pool.buffers) {
+            submit(pool, buffer, &mut queue)?;
+        }
         pool.start().context("MAGI-2 expert staging")?;
         let rows = start;
         self.rt.prepare_faults(&s)?;
@@ -639,7 +656,7 @@ impl Model {
         let trace = crate::backend::diagnostics_enabled();
         let mark = || s.record_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT));
         let mut dense_wait = Vec::new();
-        let read_ahead = |layer: &Layer| -> Result<_> {
+        let mut read_ahead = |layer: &Layer, pool: &mut ExpertPool| -> Result<_> {
             trace_memory(&self.rt.device, "layer", Some(layer.index))?;
             let begin = (trace && layer.experts.is_none() && layer.resident().is_none())
                 .then(mark)
@@ -657,17 +674,31 @@ impl Model {
                 }
                 slot.end = slot.start + len;
             }
-            match layer
-                .streamed((&self.spec, &self.checkpoint), &upload, slot)
-                .with_context(|| format!("MAGI-2 layer {} upload", layer.index))?
-            {
+            let data = if matches!(layer.home, Home::Disk(_)) {
+                let (i, rx) = queue.pop_front().context("missing layer read")?;
+                ensure!(
+                    i == layer.index,
+                    "unexpected layer {i}, expected {}",
+                    layer.index
+                );
+                Some(rx.recv().context("layer reader lost")??)
+            } else {
+                None
+            };
+            let w = layer
+                .streamed(spec, &upload, slot, data.as_ref())
+                .with_context(|| format!("MAGI-2 layer {} upload", layer.index))?;
+            if let Some(data) = data {
+                submit(pool, data.bytes, &mut queue)?;
+            }
+            match w {
                 Some(w) => Ok(Some((w, upload.record_event(None)?, begin))),
                 None => Ok(None),
             }
         };
         let result = (|| -> Result<()> {
             let mut ahead = match layers.first() {
-                Some(layer) => read_ahead(layer)?,
+                Some(layer) => read_ahead(layer, pool)?,
                 None => None,
             };
             for (i, layer) in layers.iter().enumerate() {
@@ -704,14 +735,14 @@ impl Model {
                 let following = layers.get(i + 1);
                 let overlap = is_moe && following.is_some_and(|l| l.experts.is_some());
                 if let Some(layer) = following.filter(|_| overlap) {
-                    ahead = read_ahead(layer)?;
+                    ahead = read_ahead(layer, pool)?;
                 }
                 if let Some(done) = current {
                     upload.wait(&s.record_event(None)?)?;
                     drop(done);
                 }
                 if let Some(layer) = following.filter(|_| !overlap) {
-                    ahead = read_ahead(layer)?;
+                    ahead = read_ahead(layer, pool)?;
                 }
             }
             pool.finish()

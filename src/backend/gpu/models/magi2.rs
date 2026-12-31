@@ -29,6 +29,7 @@ use crate::backend::gpu::{
     LaunchConfig, PinnedHostSlice, PushKernelArg,
 };
 use crate::experts::catalogue::{ExpertCatalogue, ExpertGeometry};
+use crate::experts::disk::SpanReader;
 use crate::format::checkpoint::MappedCheckpoint;
 use crate::format::checkpoint::TensorEntry;
 use crate::format::checkpoint::TensorManifest;
@@ -174,7 +175,10 @@ fn layer_work_bytes(
 /// Device bytes `Layer::upload_weights` allocates for layer `layer` (each `CudaSlice` rounded up
 /// to `page`).
 fn streamed_layer_bytes(spec: &Magi2Spec, layer: usize, page: usize) -> usize {
-    let round = |bytes: usize| bytes.div_ceil(page) * page;
+    layer_bytes(spec, layer, |bytes| bytes.next_multiple_of(page))
+}
+
+fn layer_bytes(spec: &Magi2Spec, layer: usize, round: impl Fn(usize) -> usize + Copy) -> usize {
     let m = spec.modalities(layer);
     let h = spec.hidden;
     let q = spec.heads * spec.head_dim;
@@ -326,21 +330,19 @@ fn forward_bytes(
     (r(rows * wide * 2) + r(rows * spec.heads * 4) + adapters.max(layers)).next_multiple_of(page)
 }
 
-/// Device bytes of layer `layer`'s non-expert weights.
-fn layer_weight_bytes(manifest: &TensorManifest, layer: usize) -> usize {
+fn layer_tables(
+    manifest: &TensorManifest,
+    layer: usize,
+) -> impl Iterator<Item = (&str, &TensorEntry)> {
     let prefix = format!("block.layers.{layer}.");
-    manifest
-        .entries
-        .iter()
-        .filter_map(|(name, entry)| name.strip_prefix(&prefix).map(|role| (role, entry.bytes)))
-        .map(|(role, bytes)| {
-            if role.starts_with("mlp.moe_mlp.W_") {
-                0
-            } else {
-                bytes
-            }
-        })
-        .sum()
+    manifest.entries.iter().filter_map(move |(name, entry)| {
+        let role = name.strip_prefix(&prefix)?;
+        (!role.starts_with("mlp.moe_mlp.W_")).then_some((role, entry))
+    })
+}
+
+fn layer_weight_bytes(manifest: &TensorManifest, layer: usize) -> usize {
+    layer_tables(manifest, layer).map(|(_, e)| e.bytes).sum()
 }
 
 struct SupplyBudget {
@@ -356,13 +358,20 @@ struct SupplyBudget {
 enum Placement {
     Device,
     Pinned,
-    Mapped,
+    Disk,
 }
+
+struct HostLayer {
+    bytes: PinnedHostSlice<u8>,
+    spans: Vec<(String, usize, usize)>,
+}
+
+type LayerFiles = Vec<(String, TensorEntry, Arc<SpanReader>)>;
 
 enum Home {
     Device(Box<Weights>),
-    Pinned(PinnedHostSlice<u8>, Vec<(String, usize, usize)>),
-    Mapped,
+    Pinned(HostLayer),
+    Disk(Arc<LayerFiles>),
 }
 
 fn table_named<'a>(tables: &'a [(String, Vec<u8>)], name: &str) -> Result<&'a [u8]> {
@@ -464,6 +473,7 @@ struct SupplyPlan {
 /// The reader drains DMA before the device batches and pinned cache are dropped.
 pub struct ExpertPool {
     reader: Reader,
+    buffers: Vec<PinnedHostSlice<u8>>,
     rt: Rc<Runtime>,
     admitted: [usize; 3],
     workspace: (usize, usize),
@@ -518,6 +528,7 @@ fn f32s(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+#[cfg(test)]
 fn bf16s(bytes: &[u8]) -> Vec<bf16> {
     bytes
         .as_chunks::<2>()

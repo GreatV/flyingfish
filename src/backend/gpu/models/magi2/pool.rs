@@ -98,6 +98,7 @@ impl ExpertPool {
             .collect();
         let mut pool = Self {
             reader,
+            buffers: Vec::new(),
             rt: rt.clone(),
             admitted: [0; 3],
             workspace: (0, 0),
@@ -336,9 +337,22 @@ impl SupplyBudget {
         ))
     }
 
-    fn staging(&self, batch: usize) -> usize {
+    pub(super) fn buffer(&self, spec: &Magi2Spec, i: usize) -> usize {
+        // Per table: aligned destination and file prefix. Unit scales cover the final read tail.
+        layer_bytes(spec, i, |bytes| bytes + 2 * self.alignment)
+    }
+
+    pub(super) fn largest(&self, spec: &Magi2Spec) -> usize {
+        (0..spec.layers)
+            .map(|i| self.buffer(spec, i))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn staging(&self, spec: &Magi2Spec, batch: usize) -> usize {
         (2 * batch.next_multiple_of(self.page)).next_multiple_of(self.segment)
             + pinned_mapping_bytes(3, batch + 2 * self.alignment, self.page, self.unified)
+            + pinned_mapping_bytes(2, self.largest(spec), self.page, self.unified)
     }
 
     // Two time vectors, RoPE, time embedding and three Euler buffers beyond the live inputs.
@@ -367,8 +381,9 @@ impl SupplyBudget {
             streamed_pair_bytes(spec, &vec![true; spec.layers]),
             width,
         )?;
-        let gpu = keep + self.staging(batch);
+        let gpu = keep + self.staging(spec, batch);
         let host = 3 * host_charge(batch + 2 * self.alignment)
+            + 2 * host_charge(self.largest(spec))
             + Self::forward_host_bytes(spec, rows)
             + if self.unified { gpu } else { 0 };
         Ok((gpu + self.device_reserve, host + self.host_reserve))
@@ -521,7 +536,7 @@ impl Model {
         let plan = |free| -> Result<_> {
             let (width, gpu) = budget.select(spec, rows, (free, available.1))?;
             let batch = batch_bytes(spec, width)?;
-            let space = Some(gpu - budget.staging(batch));
+            let space = Some(gpu - budget.staging(spec, batch));
             let (keep, blocks) = forward_plan(spec, page, rows, stream, width, space)?;
             Ok((width, gpu, batch, keep, blocks))
         };
@@ -555,32 +570,46 @@ impl Model {
         let slots = (2 * stride).next_multiple_of(segment);
         let mut ram =
             available.1 - budget.host_reserve - SupplyBudget::forward_host_bytes(spec, rows);
+        let peak = self.rt.device.info.peak_tensor_ops_per_second(false)?;
+        let expert_time =
+            (6 * EXPERT_WIDTH * m.expert_ffn * m.heads * m.top_k * rows.iter().sum::<usize>())
+                as f64
+                / peak;
+        let ahead = (batch * (m.heads * m.experts / width)) as f64 - rate * expert_time;
+        let target = ((ahead.min(rate * pause).max(0.) / batch as f64).ceil() as usize + 3)
+            .max(workers + 2)
+            .min(count.max(3));
+        let ring_len = batch + 2 * budget.alignment;
+        let max = budget.largest(spec);
+        let map = pinned_mapping_bytes(2, max, page, unified);
         let mut leaves = 0;
         let mut pin = |n: usize, bytes, space: usize, ram: &mut usize| {
             let leaf = pinned_mapping_bytes(1, bytes, 1, unified);
             let mut take = n.min(*ram / host_charge(bytes));
-            if let Some(limit) = (space / page * page - leaves).checked_div(leaf) {
+            if let Some(limit) = ((space / page * page).saturating_sub(leaves)).checked_div(leaf) {
                 take = take.min(limit);
             }
             leaves += take * leaf;
             *ram -= take * host_charge(bytes);
             take
         };
-        let target = ((rate * pause / batch as f64).ceil() as usize + 3).max(workers + 2);
-        let ring_len = batch + 2 * budget.alignment;
         let reserved = if unified { keep + slots } else { 0 };
-        ram -= reserved;
-        let target = target.min(count.max(3));
-        let ring = pin(target, ring_len, gpu - keep - slots, &mut ram);
-        let depth = workers.min(ring - 2);
+        ram -= reserved + 2 * host_charge(max);
+        let ring = pin(
+            target.min(workers + 2),
+            ring_len,
+            gpu - keep - slots - map,
+            &mut ram,
+        );
         if unified {
             ram += reserved;
             gpu = gpu.min(ram);
             ram -= gpu;
         }
-        let ring_map = pinned_mapping_bytes(ring, ring_len, page, unified);
+        ram += 2 * host_charge(max);
+        let ring_map = pinned_mapping_bytes(ring, ring_len, page, unified) + map;
         let mut layer = 0;
-        let mut placement = vec![Placement::Mapped; spec.layers];
+        let mut placement = vec![Placement::Disk; spec.layers];
         let mut order: Vec<_> = (0..spec.layers).collect();
         order.sort_by_key(|i| m.layers.contains(i));
         let mut resident: usize = self
@@ -607,9 +636,31 @@ impl Model {
         let device = if slots == count { count } else { slots - 2 };
         let pooled = (layer + slots * stride).next_multiple_of(segment);
         let space = gpu - keep - pooled;
+        order.retain(|&i| placement[i] == Placement::Disk);
+        order.sort_by_key(|&i| std::cmp::Reverse(budget.buffer(spec, i)));
+        let size = |n| order.get(n).map_or(0, |&i| budget.buffer(spec, i));
+        let single = size(0) > 2 * size(1);
+        let buffer = size(usize::from(single));
+        if single {
+            let i = order[0];
+            let bytes = layer_weight_bytes(&self.manifest, i);
+            ensure!(
+                pin(1, bytes + 12, space, &mut ram) == 1,
+                "no space for largest layer"
+            );
+            placement[i] = Placement::Pinned;
+            resident += bytes;
+        }
+        if buffer > 0 {
+            ensure!(
+                pin(2, buffer, space, &mut ram) == 2,
+                "no space for layer buffers"
+            );
+        }
+        let ring = ring + pin(target - ring, ring_len, space, &mut ram);
         for i in order {
             let p = &mut placement[i];
-            if *p == Placement::Mapped {
+            if *p == Placement::Disk {
                 let bytes = layer_weight_bytes(&self.manifest, i);
                 if pin(1, bytes + 3 * size_of::<f32>(), space, &mut ram) == 1 {
                     resident += bytes;
@@ -617,7 +668,9 @@ impl Model {
                 }
             }
         }
+        let depth = workers.min(ring - 2);
         let host = pin(count - device, batch, space, &mut ram);
+        let disk = placement.iter().filter(|p| **p == Placement::Disk).count();
         if crate::backend::diagnostics_enabled() {
             eprintln!(
                 "{}",
@@ -627,7 +680,7 @@ impl Model {
                 "calibration_bytes":available.0.saturating_sub(free),"mapping_bytes":leaves.next_multiple_of(page),
                 "pool_padding":pooled-layer-slots*stride,
                 "rate":rate,"pause":pause,"forward_bytes":keep,"device_reserve":budget.device_reserve, "query_rows":blocks.query, "cache_norm":blocks.cache_norm,
-                "resident_bytes":resident+(device+host)*batch,"mapped_layers":placement.iter().filter(|p|**p==Placement::Mapped).count(),
+                "resident_bytes":resident+(device+host)*batch,"disk_layers":disk, "layer_buffers":if disk>0 {2*buffer} else {0},
                 "disk_batches":count-device-host}})
             );
         }
@@ -649,6 +702,12 @@ impl Model {
                 depth,
             },
         )?;
+        if disk > 0 {
+            for _ in 0..2 {
+                pool.buffers
+                    .push(pinned_zeros(&self.rt.device.ctx, buffer)?);
+            }
+        }
         pool.admitted = rows;
         pool.blocks = blocks;
         pool.workspace = (keep, streamed_pair_bytes(spec, &streamed));
