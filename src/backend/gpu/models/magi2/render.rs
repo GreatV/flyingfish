@@ -72,19 +72,6 @@ pub struct Pipeline {
     ordinal: usize,
 }
 
-fn quantize(out: &mut [u8], width: usize, frame: usize, ch: usize, plane: &[f32]) -> Result<()> {
-    for (p, &v) in plane.iter().enumerate() {
-        ensure!(
-            v.is_finite(),
-            "non-finite video pixel frame={frame} channel={ch} row={} column={}",
-            p / width,
-            p % width
-        );
-        out[(frame * plane.len() + p) * 3 + ch] = ((v * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0) as u8;
-    }
-    Ok(())
-}
-
 /// Runs `steps` dual-shift Euler denoising steps without CFG. In I2V (`first_frame = Some`),
 /// frame 0 of `video` (`[z, T, H, W]`, channel-major) is pinned to `first_frame` (`[z, 1, H, W]`)
 /// before and after every step with diffusion time `0.0`.
@@ -411,10 +398,10 @@ impl Pipeline {
         let area = request.height * request.width;
         let frame_count = decoded_frames + tail;
         let mut frames_out = vec![0u8; frame_count * area * 3];
-        VideoDecoder::open(&self.root.join("turbo_vae"), ord, rt)?.decode(
+        VideoDecoder::open(&self.root.join("turbo_vae"), ord, rt)?.decode_rgb8(
             &latent,
             (frames, h, w),
-            |frame, ch, row| quantize(&mut frames_out, request.width, frame, ch, row),
+            &mut frames_out[..decoded_frames * area * 3],
         )?;
         let frame_bytes = area * 3;
         let last_start = (decoded_frames - 1) * frame_bytes;

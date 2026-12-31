@@ -76,11 +76,31 @@ struct Kernels {
     norm: CudaFunction,
     unfold: CudaFunction,
     upsample: CudaFunction,
-    unpatchify: CudaFunction,
+    unpatchify_rgb8: CudaFunction,
 }
 
 /// Activation geometry `(frames, height, width, channels)` of a channels-last buffer.
 type Shape = (usize, usize, usize, usize);
+
+struct WindowSlice {
+    first: bool,
+    frame: usize,
+    head: usize,
+    tail: usize,
+    tiles: usize,
+    halo: usize,
+}
+
+struct TileCrop {
+    y0: usize,
+    y1: usize,
+    ya: usize,
+    yb: usize,
+    x0: usize,
+    x1: usize,
+    xa: usize,
+    xb: usize,
+}
 
 pub struct VideoDecoder {
     device: Device,
@@ -386,7 +406,7 @@ impl VideoDecoder {
             norm: norm.load_function("rms_norm_offset_f32w")?,
             unfold: vision.load_function("time_unfold_bf16")?,
             upsample: vision.load_function("upsample_nearest2_bf16")?,
-            unpatchify: vision.load_function("unpatchify_width_major_bf16")?,
+            unpatchify_rgb8: vision.load_function("unpatchify_rgb8_width_major_bf16")?,
         };
         let s = device.stream.clone();
         let mut l = Loader {
@@ -467,16 +487,101 @@ impl VideoDecoder {
 }
 
 impl VideoDecoder {
-    /// Decodes `latent` `[48, T, h, w]` (F32, as the sampler holds it) to BF16-valued F32 frames
-    /// `[out_channels, 4T - 3, 16h, 16w]`: the latent rounded to BF16, denormalised
-    /// `z / (1 / std) + mean` in F32 and rounded to BF16, padded by repeating its last frame to
-    /// `first_chunk + k * step`, decoded in windows (one context latent each side, `overlap`
-    /// pixel frames cut at inner edges) and trimmed by the padding's frames.
-    pub(super) fn decode(
+    /// Decodes `latent` `[48, T, h, w]` (F32) to interleaved RGB8 `[4T - 3, 16h, 16w, 3]` on GPU.
+    pub(super) fn decode_rgb8(
         &self,
         latent: &[f32],
         (frames, height, width): (usize, usize, usize),
-        mut emit: impl FnMut(usize, usize, &[f32]) -> Result<()>,
+        out: &mut [u8],
+    ) -> Result<()> {
+        let keep = 4 * frames - 3;
+        let (out_h, out_w) = (height * 16, width * 16);
+        ensure!(
+            out.len() == keep * out_h * out_w * 3,
+            "rgb8 output holds {} bytes, expected {}",
+            out.len(),
+            keep * out_h * out_w * 3
+        );
+        self.decode_windows(latent, (frames, height, width), |rows, shape, win| {
+            let s = self.device.stream.clone();
+            let flag = s.alloc_zeros::<u32>(1)?;
+            let p = self.config.patch;
+            let frame_bytes = out_h * out_w * 3;
+            let mut decoded = None;
+            self.for_each_tile(
+                rows,
+                shape,
+                (win.first, win.tiles, win.halo),
+                |conv_out, ts, crop| {
+                    let (f, th, tw, _) = ts;
+                    let (oh, ow) = (th * p, tw * p);
+                    let scale = oh / (crop.yb - crop.ya);
+                    ensure!(
+                        oh == (crop.yb - crop.ya) * scale && ow == (crop.xb - crop.xa) * scale,
+                        "tile decode of {} x {} returned {oh} x {ow}",
+                        crop.yb - crop.ya,
+                        crop.xb - crop.xa
+                    );
+                    let (y0, keep_h) = ((crop.y0 - crop.ya) * scale, (crop.y1 - crop.y0) * scale);
+                    let (x0, keep_w) = ((crop.x0 - crop.xa) * scale, (crop.x1 - crop.x0) * scale);
+                    ensure!(f >= win.head + win.tail, "invalid video window shape");
+                    let take = (f - win.head - win.tail).min(keep - win.frame);
+                    if let Some(prev) = decoded {
+                        ensure!(prev == take, "tiles decode {take} and {prev} frames");
+                    }
+                    decoded = Some(take);
+                    let rgb = s.alloc_zeros::<u8>(take * keep_h * keep_w * 3)?;
+                    unsafe {
+                        s.launch_builder(&self.kernels.unpatchify_rgb8)
+                            .arg(&ptr(&conv_out, &s))
+                            .arg(&ptr(&rgb, &s))
+                            .arg(&ptr(&flag, &s))
+                            .arg(&u32::try_from(f)?)
+                            .arg(&u32::try_from(th)?)
+                            .arg(&u32::try_from(tw)?)
+                            .arg(&u32::try_from(p)?)
+                            .arg(&u32::try_from(win.head)?)
+                            .arg(&u32::try_from(take)?)
+                            .arg(&u32::try_from(y0)?)
+                            .arg(&u32::try_from(keep_h)?)
+                            .arg(&u32::try_from(x0)?)
+                            .arg(&u32::try_from(keep_w)?)
+                            .launch(flat(rgb.len()))?;
+                    }
+                    let bad = s.clone_dtoh(&flag)?[0];
+                    ensure!(
+                        bad == 0,
+                        "non-finite video pixel in frame window starting at {}",
+                        win.frame
+                    );
+                    let host = s.clone_dtoh(&rgb)?;
+                    if win.tiles == 1 {
+                        let dst = win.frame * frame_bytes;
+                        out[dst..dst + host.len()].copy_from_slice(&host);
+                    } else {
+                        let row_bytes = keep_w * 3;
+                        for t in 0..take {
+                            for y in 0..keep_h {
+                                let src = (t * keep_h + y) * row_bytes;
+                                let dst = (win.frame + t) * frame_bytes
+                                    + ((crop.y0 * scale + y) * out_w + crop.x0 * scale) * 3;
+                                out[dst..dst + row_bytes]
+                                    .copy_from_slice(&host[src..src + row_bytes]);
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            decoded.context("video decode produced no tiles")
+        })
+    }
+
+    fn decode_windows(
+        &self,
+        latent: &[f32],
+        (frames, height, width): (usize, usize, usize),
+        mut on_window: impl FnMut(&[bf16], Shape, WindowSlice) -> Result<usize>,
     ) -> Result<()> {
         let c = MEAN.len();
         for (_, module) in &self.faults {
@@ -538,19 +643,18 @@ impl VideoDecoder {
                     &mut rows,
                 )?;
             }
-            let (pixels, f, area) =
-                self.tiled_window(&rows, (len, height, width, c), (first, tiles, halo))?;
-            ensure!(
-                area == plane * 16 * 16 && pixels.len() == 3 * f * area && f >= head + tail,
-                "invalid video window shape"
-            );
-            for t in (head..f - tail).take(keep - frame) {
-                for ch in 0..3 {
-                    let src = (ch * f + t) * area;
-                    emit(frame, ch, &pixels[src..src + area])?;
-                }
-                frame += 1;
-            }
+            frame += on_window(
+                &rows,
+                (len, height, width, c),
+                WindowSlice {
+                    first,
+                    frame,
+                    head,
+                    tail,
+                    tiles,
+                    halo,
+                },
+            )?;
         }
         ensure!(
             frame == keep,
@@ -567,19 +671,32 @@ impl VideoDecoder {
         Ok(())
     }
 
-    /// `window` over `tiles x tiles` spatial tiles of the latent `rows`, each decoded with `halo`
-    /// latent pixels of context and its interior kept: pixels `[channels, frames, h, w]`, frames and `h * w`.
-    fn tiled_window(
+    /// Runs `window_out` over `tiles x tiles` spatial tiles and passes each tile's `conv_out`
+    /// buffer, `(frames, th, tw, channels)` shape and crop bounds.
+    fn for_each_tile(
         &self,
         rows: &[bf16],
         (len, height, width, c): Shape,
         (first, tiles, halo): (bool, usize, usize),
-    ) -> Result<(Vec<f32>, usize, usize)> {
+        mut on_tile: impl FnMut(CudaSlice<bf16>, Shape, TileCrop) -> Result<()>,
+    ) -> Result<()> {
         if tiles == 1 {
-            let (pixels, (f, h, w, _)) = self.window(rows, (len, height, width, c), first)?;
-            return Ok((pixels, f, h * w));
+            let (out, ts) = self.window_out(rows, (len, height, width, c), first)?;
+            return on_tile(
+                out,
+                ts,
+                TileCrop {
+                    y0: 0,
+                    y1: height,
+                    ya: 0,
+                    yb: height,
+                    x0: 0,
+                    x1: width,
+                    xa: 0,
+                    xb: width,
+                },
+            );
         }
-        let (mut out, mut frames, mut hp, mut wp) = (Vec::new(), 0, 0, 0);
         for ty in 0..tiles {
             for tx in 0..tiles {
                 let (y0, y1) = (ty * height / tiles, (ty + 1) * height / tiles);
@@ -595,37 +712,33 @@ impl VideoDecoder {
                         crop[dst..dst + tw * c].copy_from_slice(&rows[src..src + tw * c]);
                     }
                 }
-                let (pixels, (f, h, w, _)) = self.window(&crop, (len, th, tw, c), first)?;
-                let scale = h / th;
-                ensure!(
-                    h == th * scale
-                        && w == tw * scale
-                        && pixels.len() == self.config.out_channels * f * h * w,
-                    "tile decode of {th} x {tw} returned {h} x {w}"
-                );
-                if out.is_empty() {
-                    (frames, hp, wp) = (f, height * scale, width * scale);
-                    out = vec![0f32; self.config.out_channels * f * hp * wp];
-                }
-                ensure!(f == frames, "tiles decode {f} and {frames} frames");
-                let n = (x1 - x0) * scale;
-                for ch in 0..self.config.out_channels {
-                    for t in 0..f {
-                        for y in y0 * scale..y1 * scale {
-                            let src = ((ch * f + t) * h + y - ya * scale) * w + (x0 - xa) * scale;
-                            let dst = ((ch * f + t) * hp + y) * wp + x0 * scale;
-                            out[dst..dst + n].copy_from_slice(&pixels[src..src + n]);
-                        }
-                    }
-                }
+                let (out, ts) = self.window_out(&crop, (len, th, tw, c), first)?;
+                on_tile(
+                    out,
+                    ts,
+                    TileCrop {
+                        y0,
+                        y1,
+                        ya,
+                        yb,
+                        x0,
+                        x1,
+                        xa,
+                        xb,
+                    },
+                )?;
             }
         }
-        Ok((out, frames, hp * wp))
+        Ok(())
     }
 
-    /// One decoder pass over channels-last 16-bit rows returns F32 pixels
-    /// `[out_channels, frames, 16h, 16w]` and their shape.
-    fn window(&self, rows: &[bf16], shape: Shape, first: bool) -> Result<(Vec<f32>, Shape)> {
+    /// One decoder pass over channels-last 16-bit rows returns `conv_out` on device and its shape.
+    fn window_out(
+        &self,
+        rows: &[bf16],
+        shape: Shape,
+        first: bool,
+    ) -> Result<(CudaSlice<bf16>, Shape)> {
         let s = self.device.stream.clone();
         let mut x = s.clone_htod(rows)?;
         let mut shape = shape;
@@ -681,32 +794,7 @@ impl VideoDecoder {
         let normed = self.norm(&s, (&x, shape), NORM_EPS)?;
         self.silu(&s, &normed)?;
         let out = self.conv(&s, &self.conv_out, (&normed, shape), None)?;
-        let p = self.config.patch;
-        let pixels = s.alloc_zeros::<bf16>(out.len())?;
-        unsafe {
-            s.launch_builder(&self.kernels.unpatchify)
-                .arg(&ptr(&out, &s))
-                .arg(&ptr(&pixels, &s))
-                .arg(&u32::try_from(shape.0)?)
-                .arg(&u32::try_from(shape.1)?)
-                .arg(&u32::try_from(shape.2)?)
-                .arg(&u32::try_from(self.config.out_channels)?)
-                .arg(&1u32)
-                .arg(&u32::try_from(p)?)
-                .launch(flat(pixels.len()))?;
-        }
-        let host: Vec<bf16> = s.clone_dtoh(&pixels)?;
-        let widen = |v: &bf16| {
-            if self.half {
-                f32::from(half::f16::from_bits(v.to_bits()))
-            } else {
-                v.to_f32()
-            }
-        };
-        Ok((
-            host.iter().map(widen).collect(),
-            (shape.0, shape.1 * p, shape.2 * p, self.config.out_channels),
-        ))
+        Ok((out, shape))
     }
 
     /// `norm1 -> ReLU/SiLU -> conv1 -> norm2 -> SiLU -> conv2`, plus `x` or
@@ -832,6 +920,12 @@ impl VideoDecoder {
         let columns = if c.k == 1 && c.kt == 1 {
             None
         } else {
+            ensure!(
+                channels.is_multiple_of(8) && c.kt * c.k * c.k <= 27,
+                "conv3d_im2col_kt_bf16 requires channels % 8 == 0 and kt*k*k <= 27, got channels={channels} kt={} k={}",
+                c.kt,
+                c.k
+            );
             Some(s.alloc_zeros::<bf16>(chunk * k)?)
         };
         let partial = s.alloc_zeros::<f32>(chunk * c.out)?;
@@ -852,7 +946,11 @@ impl VideoDecoder {
                             .arg(&u32::try_from(c.k)?)
                             .arg(&((offset + start) as u64))
                             .arg(&u32::try_from(rows)?)
-                            .launch(flat(rows * k))?;
+                            .launch(LaunchConfig {
+                                grid_dim: (u32::try_from(rows.min(65_535))?, 1, 1),
+                                block_dim: (256, 1, 1),
+                                shared_mem_bytes: 0,
+                            })?;
                     }
                     view(
                         columns,

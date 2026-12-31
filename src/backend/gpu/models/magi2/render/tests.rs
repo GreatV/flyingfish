@@ -320,25 +320,6 @@ fn check_fit_budget_pins_exact_and_minus_one_byte_boundaries() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn rgb8_keeps_the_pixel_order_and_rejects_nonfinite_values() -> Result<()> {
-    let mut out = [0u8; 36];
-    for ch in 0..3 {
-        quantize(&mut out, 3, 1, ch, &[-2., -1., 0., 0.5, 1., 2.])?;
-    }
-    assert_eq!(
-        out[18..],
-        [
-            0, 0, 0, 0, 0, 0, 127, 127, 127, 191, 191, 191, 255, 255, 255, 255, 255, 255
-        ]
-    );
-    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        let err = quantize(&mut out, 3, 1, 2, &[0., 0., 0., 0., bad, 0.]).unwrap_err();
-        assert!(err.to_string().contains("frame=1 channel=2 row=1 column=1"));
-    }
-    Ok(())
-}
-
 /// Verifies `preflight_refs` computes exact decoded visual/audio row counts on
 /// `vid_delayed_audio.mp4` and a 2 s AAC file (where `format.duration` estimation differed),
 /// and rejects audio-less or `< 1024`-sample files before Qwen loads.
