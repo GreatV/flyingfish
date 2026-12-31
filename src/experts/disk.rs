@@ -43,7 +43,16 @@ pub(crate) struct AlignedBytes {
     backing: AlignedBacking,
 }
 
+// SAFETY: each allocation has one owner and no thread-affine resources.
+unsafe impl Send for AlignedBytes {}
+
 impl AlignedBytes {
+    #[cfg(feature = "cuda")]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        // SAFETY: the allocation holds len initialized bytes throughout this borrow.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len()) }
+    }
+
     pub(crate) fn new(bytes: usize, alignment: usize) -> Result<Self> {
         ensure!(bytes > 0, "zero aligned buffer bytes");
         ensure!(
@@ -1421,24 +1430,40 @@ impl DiskReader {
             plan.scan = scan;
         }
         let ring_align = usize::try_from(alignment)?;
-        let ring = (0..ring_slots)
-            .map(|_| AlignedSlot::new(plan.ring_bytes, ring_align))
-            .collect::<Result<Vec<_>>>()?;
+        let bytes = plan.ring_bytes;
         let shards = Arc::new(shards);
         let pool = ReadPool::start(
             Arc::clone(&shards),
             depth,
             (ring_slots as usize).div_ceil(depth),
         )?;
-        Ok(Self {
+        let mut reader = Self {
             shards,
             per_expert,
-            ring,
+            ring: Vec::with_capacity(ring_slots as usize),
             next: Cell::new(0),
             staging: Cell::new(None),
             plan: Some(Arc::new(plan)),
             pool,
-        })
+        };
+        #[cfg(feature = "cuda")]
+        if scan.is_some() {
+            let jobs = (0..ring_slots)
+                .map(|i| {
+                    reader.enqueue_layer(i as usize, move || AlignedSlot::new(bytes, ring_align))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for job in jobs {
+                reader
+                    .ring
+                    .push(job.recv().context("ring allocator stopped")??);
+            }
+            return Ok(reader);
+        }
+        for _ in 0..ring_slots {
+            reader.ring.push(AlignedSlot::new(bytes, ring_align)?);
+        }
+        Ok(reader)
     }
 
     pub fn open_ranges(

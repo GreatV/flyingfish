@@ -20,7 +20,12 @@ impl ExpertFiles {
 }
 
 impl ExpertPool {
-    pub(super) fn build(layers: &[Layer], plan: SupplyPlan) -> Result<Self> {
+    fn build(
+        rt: &Rc<Runtime>,
+        m: &Magi2Moe,
+        files: &[(usize, ExpertFiles)],
+        plan: SupplyPlan,
+    ) -> Result<Self> {
         let SupplyPlan {
             width,
             device,
@@ -28,21 +33,9 @@ impl ExpertPool {
             depth,
             ring,
         } = plan;
-        let layer = layers
-            .iter()
-            .find(|l| l.experts.is_some())
-            .context("no expert layers")?;
-        let rt = &layer.rt;
-        let m = &layer.moe;
-        let mut indices = Vec::new();
-        let mut planes = Vec::new();
-        for l in layers {
-            if let Some(files) = &l.experts {
-                indices.push(l.index);
-                planes.push(files.planes.each_ref());
-            }
-        }
-        let dir = &layer.experts.as_ref().context("missing expert files")?.dir;
+        let dir = &files.first().context("no expert layers")?.1.dir;
+        let (indices, planes): (Vec<_>, Vec<_>) =
+            files.iter().map(|(i, f)| (*i, f.planes.each_ref())).unzip();
         let geometry = ExpertGeometry {
             layers: u32::try_from(planes.len())?,
             first_layer: 0,
@@ -429,6 +422,18 @@ fn expert_width(experts: usize, limit: usize) -> Result<usize> {
 }
 
 impl Model {
+    pub(super) fn supply(&self, plan: SupplyPlan) -> Result<ExpertPool> {
+        let m = &self.spec.moe;
+        let files = (0..self.spec.layers)
+            .filter(|i| m.layers.contains(i))
+            .map(|i| {
+                let prefix = format!("block.layers.{i}");
+                ExpertFiles::open(&self.dir, &self.manifest, &prefix).map(|files| (i, files))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ExpertPool::build(&self.rt, m, &files, plan)
+    }
+
     pub(super) fn load(&self, i: usize, placement: Placement) -> Result<Layer> {
         Layer::load(
             self.rt.clone(),
@@ -599,6 +604,7 @@ impl Model {
             .max(workers + 2)
             .min(count.max(3));
         let ring_len = batch + 2 * budget.alignment;
+        let pinned = |bytes: usize| (bytes + 12).next_multiple_of(budget.alignment);
         let max = budget.largest(spec);
         let map = pinned_mapping_bytes(2, max, page, unified);
         let mut leaves = 0;
@@ -664,7 +670,7 @@ impl Model {
             let i = order[0];
             let bytes = layer_weight_bytes(&self.manifest, i);
             ensure!(
-                pin(1, bytes + 12, space, &mut ram) == 1,
+                pin(1, pinned(bytes), space, &mut ram) == 1,
                 "no space for largest layer"
             );
             placement[i] = Placement::Pinned;
@@ -681,7 +687,7 @@ impl Model {
             let p = &mut placement[i];
             if *p == Placement::Disk {
                 let bytes = layer_weight_bytes(&self.manifest, i);
-                if pin(1, bytes + 3 * size_of::<f32>(), space, &mut ram) == 1 {
+                if pin(1, pinned(bytes), space, &mut ram) == 1 {
                     resident += bytes;
                     *p = Placement::Pinned;
                 }
@@ -703,24 +709,13 @@ impl Model {
                 "disk_batches":count-device-host}})
             );
         }
-        let layers = placement
-            .into_iter()
-            .enumerate()
-            .map(|(i, p)| {
-                self.load(i, p)
-                    .with_context(|| format!("MAGI-2 layer {i} setup"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut pool = ExpertPool::build(
-            &layers,
-            SupplyPlan {
-                width,
-                device,
-                host,
-                ring,
-                depth,
-            },
-        )?;
+        let mut pool = self.supply(SupplyPlan {
+            width,
+            device,
+            host,
+            ring,
+            depth,
+        })?;
         if disk > 0 {
             for _ in 0..2 {
                 pool.buffers
@@ -730,6 +725,39 @@ impl Model {
         pool.admitted = rows;
         pool.blocks = blocks;
         pool.workspace = (keep, streamed_pair_bytes(spec, &streamed));
+        let mut pending = Vec::new();
+        let half = self.rt.half;
+        for (i, &place) in placement.iter().enumerate() {
+            if place == Placement::Pinned {
+                let (checkpoint, manifest) = (self.checkpoint.clone(), self.manifest.clone());
+                let read = pool.reader.disk.enqueue_layer(pending.len(), move || {
+                    Layer::fill(&checkpoint, &manifest, i, half, budget.alignment)
+                })?;
+                pending.push((i, read));
+            }
+        }
+        let mut layers = Vec::with_capacity(spec.layers);
+        for (i, place) in placement.into_iter().enumerate() {
+            if place != Placement::Pinned {
+                layers.push(
+                    self.load(i, place)
+                        .with_context(|| format!("MAGI-2 layer {i} setup"))?,
+                );
+            }
+        }
+        for (i, read) in pending {
+            let data = read.recv().context("resident layer reader stopped")??;
+            let home = Layer::register(&self.rt, data)?;
+            layers.push(Layer::assemble(
+                self.rt.clone(),
+                &self.spec,
+                &self.manifest,
+                &self.dir,
+                i,
+                home,
+            )?);
+        }
+        layers.sort_unstable_by_key(|l| l.index);
         pool.layers = Rc::new(layers);
         Ok(pool)
     }
@@ -752,7 +780,12 @@ impl ExpertPool {
         );
         let device = if slots >= count { count } else { slots - 2 };
         Self::build(
-            std::slice::from_ref(layer),
+            &layer.rt,
+            &layer.moe,
+            &[(
+                layer.index,
+                layer.experts.clone().context("not an expert layer")?,
+            )],
             SupplyPlan {
                 width,
                 device,

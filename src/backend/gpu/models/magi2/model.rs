@@ -1,5 +1,6 @@
 //! MAGI-2 layer weight loading, model forward orchestration, and shared work buffers.
 use super::*;
+use crate::format::tensors::convert_loaded_weight;
 
 pub(super) fn finish_stage(device: &Device) -> Result<()> {
     device.ctx.synchronize()?;
@@ -80,6 +81,54 @@ impl Layer {
         )
     }
 
+    pub(super) fn fill(
+        checkpoint: &MappedCheckpoint,
+        manifest: &TensorManifest,
+        layer: usize,
+        half: bool,
+        align: usize,
+    ) -> Result<HostLayer<AlignedBytes>> {
+        let len = (layer_weight_bytes(manifest, layer) + 12).next_multiple_of(align);
+        let mut bytes = AlignedBytes::new(len, align)?;
+        let dst = bytes.as_mut();
+        let mut spans = Vec::new();
+        let mut at = 0;
+        for (name, t) in layer_tables(manifest, layer) {
+            let key = format!("block.layers.{layer}.{name}");
+            let part = &mut dst[at..at + t.bytes];
+            let src = checkpoint.tensor(&key)?.data();
+            ensure!(src.len() == part.len(), "{key} size mismatch");
+            for (from, to) in src
+                .chunks(READ_SPAN_BYTES)
+                .zip(part.chunks_mut(READ_SPAN_BYTES))
+            {
+                checkpoint
+                    .read_mapped_range(&t.shard, from, to)
+                    .with_context(|| format!("read {key}"))?;
+            }
+            convert_loaded_weight(&key, t.dtype, part, half)?;
+            spans.push((name.to_owned(), at, t.bytes));
+            at += t.bytes;
+        }
+        dst[at..at + 12].copy_from_slice(&[1.0f32.to_le_bytes(); 3].concat());
+        spans.push(("mhc.scale".to_string(), at, 12));
+        Ok(HostLayer { bytes, spans })
+    }
+
+    pub(super) fn register(rt: &Runtime, data: HostLayer<AlignedBytes>) -> Result<Home> {
+        let HostLayer { bytes, spans } = data;
+        // SAFETY: Registered owns the mapping through unregister.
+        unsafe {
+            cudarc::driver::sys::cuMemHostRegister_v2(bytes.as_ptr() as *mut _, bytes.len(), 0)
+                .result()
+                .context("register MAGI-2 layer")?
+        };
+        Ok(Home::Pinned(HostLayer {
+            bytes: Registered(ManuallyDrop::new(bytes), rt.device.ctx.clone()),
+            spans,
+        }))
+    }
+
     pub(super) fn read_tables(
         files: &LayerFiles,
         mut bytes: PinnedHostSlice<u8>,
@@ -111,12 +160,7 @@ impl Layer {
             }
             let start = base + head;
             end = start + t.bytes;
-            crate::format::tensors::convert_loaded_weight(
-                name,
-                t.dtype,
-                &mut dst[start..end],
-                half,
-            )?;
+            convert_loaded_weight(name, t.dtype, &mut dst[start..end], half)?;
             spans.push((name.clone(), start, t.bytes));
         }
         dst.get_mut(end..end + 12)
@@ -140,15 +184,16 @@ impl Layer {
         arena: Arena,
         staged: Option<&HostLayer>,
     ) -> Result<Option<Weights>> {
-        let data = match &self.home {
+        let (host, spans) = match &self.home {
             Home::Device(_) => return Ok(None),
-            Home::Pinned(data) => data,
-            Home::Disk(_) => staged.context("missing prefetched layer")?,
+            Home::Pinned(data) => (data.bytes.0.as_slice(), &data.spans),
+            Home::Disk(_) => {
+                let data = staged.context("missing prefetched layer")?;
+                (data.bytes.as_slice()?, &data.spans)
+            }
         };
-        let host = data.bytes.as_slice()?;
         let lookup = |name: &str| -> Result<&[u8]> {
-            let &(_, at, len) = data
-                .spans
+            let &(_, at, len) = spans
                 .iter()
                 .find(|(n, _, _)| n == name)
                 .with_context(|| format!("no pinned table {name}"))?;
@@ -251,25 +296,27 @@ impl Layer {
             "MAGI-2 layer {layer} outside {} layers",
             spec.layers
         );
-        let is_moe = spec.moe.layers.contains(&layer);
-        let sets = spec.modalities(layer);
-        let (streams, hidden) = (spec.streams, spec.hidden);
-        let moe_mid = spec.moe_mid();
         let p = format!("block.layers.{layer}");
         let home = match placement {
             Placement::Device => {
-                let mut tables = Vec::new();
+                use std::borrow::Cow;
+                let mut tables = std::collections::BTreeMap::new();
                 for (name, t) in layer_tables(manifest, layer) {
                     let key = format!("{p}.{name}");
-                    let mut data = checkpoint.tensor(&key)?.data().to_vec();
-                    crate::format::tensors::convert_loaded_weight(
-                        &key, t.dtype, &mut data, rt.half,
-                    )?;
-                    tables.push((name.to_owned(), data));
+                    let mut data = Cow::Borrowed(checkpoint.tensor(&key)?.data());
+                    if rt.half && t.dtype == safetensors::Dtype::BF16 {
+                        convert_loaded_weight(&key, t.dtype, data.to_mut(), true)?;
+                    }
+                    tables.insert(name, data);
                 }
-                tables.push(("mhc.scale".to_string(), [1.0f32.to_le_bytes(); 3].concat()));
+                tables.insert("mhc.scale", Cow::Owned([1.0f32.to_le_bytes(); 3].concat()));
                 let s = &rt.device.stream;
-                let lookup = |name: &str| table_named(&tables, name);
+                let lookup = |name: &str| {
+                    tables
+                        .get(name)
+                        .map(AsRef::as_ref)
+                        .with_context(|| format!("no host table {name}"))
+                };
                 let upload = Self::upload_weights(spec, layer, &lookup, s, None);
                 let sync = s.synchronize();
                 let weights = upload?;
@@ -277,22 +324,11 @@ impl Layer {
                 Home::Device(Box::new(weights))
             }
             Placement::Pinned => {
-                let size = layer_weight_bytes(manifest, layer) + 12;
-                let mut bytes = pinned_zeros(&rt.device.ctx, size)?;
-                let dst = bytes.as_mut_slice()?;
-                let mut spans = Vec::new();
-                let mut at = 0;
-                for (name, t) in layer_tables(manifest, layer) {
-                    let key = format!("{p}.{name}");
-                    let part = &mut dst[at..at + t.bytes];
-                    part.copy_from_slice(checkpoint.tensor(&key)?.data());
-                    crate::format::tensors::convert_loaded_weight(&key, t.dtype, part, rt.half)?;
-                    spans.push((name.to_owned(), at, t.bytes));
-                    at += t.bytes;
-                }
-                dst[at..].copy_from_slice(&[1.0f32.to_le_bytes(); 3].concat());
-                spans.push(("mhc.scale".to_string(), at, 12));
-                Home::Pinned(HostLayer { bytes, spans })
+                let align = crate::experts::disk::directory_alignment(dir)? as usize;
+                Self::register(
+                    &rt,
+                    Self::fill(checkpoint, manifest, layer, rt.half, align)?,
+                )?
             }
             Placement::Disk => {
                 let mut shards = std::collections::BTreeMap::new();
@@ -309,6 +345,21 @@ impl Layer {
                 Home::Disk(Arc::new(files))
             }
         };
+        Self::assemble(rt, spec, manifest, dir, layer, home)
+    }
+
+    pub(super) fn assemble(
+        rt: Rc<Runtime>,
+        spec: &Magi2Spec,
+        manifest: &TensorManifest,
+        dir: &Path,
+        layer: usize,
+        home: Home,
+    ) -> Result<Self> {
+        let is_moe = spec.moe.layers.contains(&layer);
+        let sets = spec.modalities(layer);
+        let (streams, hidden) = (spec.streams, spec.hidden);
+        let moe_mid = spec.moe_mid();
         let moe = &spec.moe;
         ensure!(
             !is_moe
@@ -335,7 +386,11 @@ impl Layer {
             rt,
             home,
             experts: if is_moe {
-                Some(ExpertFiles::open(dir, manifest, &p)?)
+                Some(ExpertFiles::open(
+                    dir,
+                    manifest,
+                    &format!("block.layers.{layer}"),
+                )?)
             } else {
                 None
             },
@@ -368,8 +423,21 @@ impl Model {
         let manifest = checkpoint.magi2_manifest(&spec)?;
         let rt = Runtime::new(ordinal, runtime)?;
         let s = &rt.device.stream;
-        let values = |name: &str| -> Result<Vec<f32>> { Ok(f32s(checkpoint.tensor(name)?.data())) };
-        let upload = |name: &str| -> Result<CudaSlice<f32>> { Ok(s.clone_htod(&values(name)?)?) };
+        let upload = |name: &str| -> Result<CudaSlice<f32>> {
+            let bytes = checkpoint.tensor(name)?.data();
+            ensure!(
+                bytes.len().is_multiple_of(4),
+                "{name}: misaligned F32 length"
+            );
+            // SAFETY: the upload initializes the entire slice before use.
+            let mut out = unsafe { allocate(s, bytes.len() / 4)? };
+            // SAFETY: the checkpoint lives through the stream synchronization.
+            let copy = unsafe { htod_async(ptr_mut(&mut out, s), bytes, s) };
+            let sync = s.synchronize();
+            copy.with_context(|| format!("{name} upload"))?;
+            sync?;
+            Ok(out)
+        };
         let mut embed = Vec::with_capacity(MODALITIES);
         for m in ["video", "audio", "text"] {
             embed.push((
@@ -391,8 +459,8 @@ impl Model {
         Ok(Self {
             rt,
             dir: dir.to_owned(),
-            manifest,
-            checkpoint,
+            manifest: Arc::new(manifest),
+            checkpoint: Arc::new(checkpoint),
             spec,
             time_channels,
             embed,
