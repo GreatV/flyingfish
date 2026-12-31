@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 #include <mma.h>
 #include <cuda_fp8.h>
+#include "../arch/async_copy_ldmatrix.cuh"
 #endif
 #include "../quant/q38_contract.cuh"
 #include "moe_word.cuh"
@@ -1006,116 +1007,6 @@ extern "C" __global__ void moe_ffn_dispatch_e4m3_f32_128(
 #define FF_SM75_BF16_ALIAS
 #include "../arch/sm75_f16.cuh"
 #endif
-// moe_head_expert_ffn(x, w_gate_up, w_down, tile_slot, tile_entry, tile_start, tile_count, token,
-//                     prob, row, contrib, base, heads, experts, width, inter):
-//   x [tokens, heads*width] 16-bit; flattened expert slot s = head*experts + e. w_gate_up
-//   [entries, 2*inter, width] (gate rows [0..inter), up rows [inter..2*inter)) and w_down
-//   [entries, width, inter], all 16-bit, stored [out, in]; entry tile_entry[tile] holds slot
-//   tile_slot[tile]. One 256-thread block (8 warps) per tile of at most 16 assignments of one
-//   slot. Tensor cores (WMMA 16x16x16, B col_major) with F32 accumulation:
-//   g = 16-bit round of x[token, head] @ w_gate[s]^T, u = 16-bit round of x[token, head] @ w_up[s]^T;
-//   h = 16-bit round of min(g,7) * sigmoid(1.702*min(g,7)) * (clamp(u,-7,7) + 1); y = 16-bit round of h @ w_down[s]^T;
-//   contrib[p - base] = float(y) * prob[row[p]] in FP32. Dynamic shared memory:
-//   (16*width + 16*inter)*2 + 8*2*256*4. width 512, inter a multiple of 16.
-extern "C" __global__ __launch_bounds__(256) void moe_head_expert_ffn(
-    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w_gate_up,
-    const __nv_bfloat16* __restrict__ w_down, const int* __restrict__ tile_slot,
-    const int* __restrict__ tile_entry, const int* __restrict__ tile_start,
-    const int* __restrict__ tile_count, const int* __restrict__ token,
-    const float* __restrict__ prob, const int* __restrict__ row,
-    float* __restrict__ contrib, long long base, int heads, int experts, int width, int inter) {
-#if defined(__HIP__)
-  __trap();
-#else
-  namespace wmma = nvcuda::wmma;
-#if __CUDA_ARCH__ >= 800
-  using E = __nv_bfloat16;
-#else
-  using E = __half;
-#endif
-  constexpr int TILE = 16, WIDTH = 512;
-  extern __shared__ __align__(32) unsigned char shared[];
-  __nv_bfloat16* s_x = reinterpret_cast<__nv_bfloat16*>(shared);
-  __nv_bfloat16* s_h = s_x + TILE * WIDTH;
-  float* s_acc = reinterpret_cast<float*>(s_h + TILE * inter);
-  if (blockDim.x != 256 || width != WIDTH || inter < 16 || inter % 16 || heads < 1 || experts < 1) {
-    __trap();
-    return;
-  }
-  const int slot = tile_slot[blockIdx.x];
-  const int entry = tile_entry[blockIdx.x];
-  const int start = tile_start[blockIdx.x];
-  const int count = tile_count[blockIdx.x];
-  if (count < 1 || count > TILE || slot < 0 || slot >= heads * experts || entry < 0) {
-    __trap();
-    return;
-  }
-  const int head = slot / experts;
-  const int t = threadIdx.x, warp = t / 32;
-  for (int i = t; i < TILE * WIDTH; i += 256) {
-    const int a = i / WIDTH, d = i % WIDTH;
-    s_x[i] = a < count ? x[((long long)token[start + a] * heads + head) * width + d]
-                       : __nv_bfloat16();
-  }
-  __syncthreads();
-  const E* wg = reinterpret_cast<const E*>(w_gate_up + (long long)entry * 2 * inter * WIDTH);
-  const E* wu = wg + (long long)inter * WIDTH;
-  const E* wd = reinterpret_cast<const E*>(w_down + (long long)entry * WIDTH * inter);
-  const E* sx = reinterpret_cast<const E*>(s_x);
-  float* g_stage = s_acc + warp * 2 * 256;
-  float* u_stage = g_stage + 256;
-  for (int block = warp; block < inter / 16; block += 8) {
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> g, u;
-    wmma::fill_fragment(g, 0.0f);
-    wmma::fill_fragment(u, 0.0f);
-    for (int k = 0; k < WIDTH; k += 16) {
-      wmma::fragment<wmma::matrix_a, 16, 16, 16, E, wmma::row_major> a;
-      wmma::fragment<wmma::matrix_b, 16, 16, 16, E, wmma::col_major> bg, bu;
-      wmma::load_matrix_sync(a, sx + k, WIDTH);
-      wmma::load_matrix_sync(bg, wg + (long long)(block * 16) * WIDTH + k, WIDTH);
-      wmma::load_matrix_sync(bu, wu + (long long)(block * 16) * WIDTH + k, WIDTH);
-      wmma::mma_sync(g, a, bg, g);
-      wmma::mma_sync(u, a, bu, u);
-    }
-    wmma::store_matrix_sync(g_stage, g, 16, wmma::mem_row_major);
-    wmma::store_matrix_sync(u_stage, u, 16, wmma::mem_row_major);
-    __syncwarp();
-    for (int i = t % 32; i < 256; i += 32) {
-      const float gq = __bfloat162float(__float2bfloat16_rn(g_stage[i]));
-      const float uq = __bfloat162float(__float2bfloat16_rn(u_stage[i]));
-      const float gc = fminf(gq, 7.0f);
-      const float uc = fminf(fmaxf(uq, -7.0f), 7.0f);
-      s_h[(i / 16) * inter + block * 16 + i % 16] =
-          __float2bfloat16_rn(gc * (1.0f / (1.0f + expf(-1.702f * gc))) * (uc + 1.0f));
-    }
-    __syncwarp();
-  }
-  __syncthreads();
-  const E* sh = reinterpret_cast<const E*>(s_h);
-  for (int block = warp; block < WIDTH / 16; block += 8) {
-    wmma::fragment<wmma::accumulator, 16, 16, 16, float> y;
-    wmma::fill_fragment(y, 0.0f);
-    for (int k = 0; k < inter; k += 16) {
-      wmma::fragment<wmma::matrix_a, 16, 16, 16, E, wmma::row_major> a;
-      wmma::fragment<wmma::matrix_b, 16, 16, 16, E, wmma::col_major> b;
-      wmma::load_matrix_sync(a, sh + k, inter);
-      wmma::load_matrix_sync(b, wd + (long long)(block * 16) * inter + k, inter);
-      wmma::mma_sync(y, a, b, y);
-    }
-    wmma::store_matrix_sync(g_stage, y, 16, wmma::mem_row_major);
-    __syncwarp();
-    for (int i = t % 32; i < 256; i += 32) {
-      const int a = i / 16;
-      if (a < count) {
-        const int r = row[start + a];
-        const float y_q = __bfloat162float(__float2bfloat16_rn(g_stage[i]));
-        contrib[((long long)start + a - base) * width + block * 16 + i % 16] = y_q * prob[r];
-      }
-    }
-    __syncwarp();
-  }
-#endif
-}
 
 // One head per pass. acc[rows,width] is rounded once into out_bf16[rows,heads,width].
 extern "C" __global__ void moe_combine_ordered_range_f32(
@@ -1265,6 +1156,209 @@ extern "C" __global__ __launch_bounds__(256) void moe_head_expert_ffn_t32(
         }
       }
       __syncwarp();
+    }
+  }
+#endif
+}
+
+#if !defined(__HIP__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void moe_ffn_mma_m16n8k16_bf16(
+    float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+
+__device__ __forceinline__ int moe_ffn_swiz_c(int r, int c) { return c ^ ((r >> 1) & 3); }
+
+__device__ __forceinline__ float moe_ffn_swiglu_clamped(float g, float u) {
+  const float gq = __bfloat162float(__float2bfloat16_rn(g));
+  const float uq = __bfloat162float(__float2bfloat16_rn(u));
+  const float gc = fminf(gq, 7.0f);
+  const float uc = fminf(fmaxf(uq, -7.0f), 7.0f);
+  return gc * (1.0f / (1.0f + expf(-1.702f * gc))) * (uc + 1.0f);
+}
+#endif
+
+// Stage 1 (sm_80+ BF16): gate/up + clamped SwiGLU -> h_out[sub_rows, inter].
+// BM=128, BN=64 (gate+up), BK=32, 3-stage cp.async, 49,152 B dynamic + 512 B static shared.
+extern "C" __global__ __launch_bounds__(256, 2) void moe_head_expert_ffn_gate_up_act_sm80(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w_gate_up,
+    const int* __restrict__ tile_slot, const int* __restrict__ tile_entry,
+    const int* __restrict__ tile_start, const int* __restrict__ tile_count,
+    const int* __restrict__ token, __nv_bfloat16* __restrict__ h_out, long long sub_base,
+    int heads, int experts, int width, int inter) {
+#if defined(__HIP__) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
+  __trap();
+#else
+  using E = __nv_bfloat16;
+  constexpr int BM = 128, BN = 64, BK = 32, ST = 3, WIDTH = 512, K_STEPS = WIDTH / BK;
+  if (blockDim.x != 256 || width != WIDTH || inter < BN || inter % BN ||
+      (int)gridDim.y != inter / BN || heads < 1 || experts < 1) { __trap(); return; }
+  const int slot = tile_slot[blockIdx.x], entry = tile_entry[blockIdx.x];
+  const int start = tile_start[blockIdx.x], count = tile_count[blockIdx.x];
+  if (count < 1 || count > BM || slot < 0 || slot >= heads * experts || entry < 0 ||
+      (long long)start < sub_base) { __trap(); return; }
+  extern __shared__ __align__(128) unsigned char smem[];
+  __shared__ int s_tok[BM];
+  E* s_a = reinterpret_cast<E*>(smem);
+  E* s_bg = s_a + ST * BM * BK;
+  E* s_bu = s_bg + ST * BN * BK;
+  const int t = threadIdx.x, warp = t >> 5, lane = t & 31, wm = warp >> 1, wn = warp & 1;
+  const int n0 = (int)blockIdx.y * BN, head = slot / experts;
+  if (t < BM) s_tok[t] = t < count ? token[start + t] : -1;
+  __syncthreads();
+  const E* wg_base = w_gate_up + ((long long)entry * 2 * inter + n0) * WIDTH;
+  const E* wu_base = wg_base + (long long)inter * WIDTH;
+  const int r0 = t >> 2, c_cp = t & 3;
+  const int sc0 = moe_ffn_swiz_c(r0, c_cp), sc1 = moe_ffn_swiz_c(r0 + 64, c_cp);
+  const int tok0 = s_tok[r0], tok1 = s_tok[r0 + 64];
+  const int sz0 = tok0 >= 0 ? 16 : 0, sz1 = tok1 >= 0 ? 16 : 0;
+  const E* x0 = x + (tok0 >= 0 ? ((long long)tok0 * heads + head) * WIDTH : 0ll);
+  const E* x1 = x + (tok1 >= 0 ? ((long long)tok1 * heads + head) * WIDTH : 0ll);
+  const E *wg_r = wg_base + (long long)r0 * WIDTH, *wu_r = wu_base + (long long)r0 * WIDTH;
+  auto issue = [&](int s, int k0) {
+    ff_async_ldm::cp16(s_a + (s * BM + r0) * BK + sc0 * 8, x0 + k0 + c_cp * 8, sz0);
+    ff_async_ldm::cp16(s_a + (s * BM + r0 + 64) * BK + sc1 * 8, x1 + k0 + c_cp * 8, sz1);
+    ff_async_ldm::cp16(s_bg + (s * BN + r0) * BK + sc0 * 8, wg_r + k0 + c_cp * 8, 16);
+    ff_async_ldm::cp16(s_bu + (s * BN + r0) * BK + sc0 * 8, wu_r + k0 + c_cp * 8, 16);
+  };
+  float g_acc[2][4][4] = {}, u_acc[2][4][4] = {};
+#pragma unroll
+  for (int s = 0; s < ST - 1; ++s) { issue(s, s * BK); ff_async_ldm::cp_async_commit(); }
+  const int a_r = wm * 32 + (lane & 15), a_c = lane >> 4, b_r = wn * 32 + (lane & 7), b_c = (lane >> 3) & 1;
+  for (int step = 0; step < K_STEPS; ++step) {
+    ff_async_ldm::cp_async_wait_group<ST - 2>();
+    __syncthreads();
+    const int next = step + ST - 1;
+    if (next < K_STEPS) issue(next % ST, next * BK);
+    ff_async_ldm::cp_async_commit();
+    const int cur = step % ST;
+    const E *ca = s_a + cur * BM * BK, *cbg = s_bg + cur * BN * BK, *cbu = s_bu + cur * BN * BK;
+#pragma unroll
+    for (int k16 = 0; k16 < 2; ++k16) {
+      uint32_t ra[2][4];
+#pragma unroll
+      for (int rm = 0; rm < 2; ++rm) {
+        const int r = a_r + rm * 16;
+        ff_async_ldm::ldsm_x4(ra[rm], ca + r * BK + moe_ffn_swiz_c(r, k16 * 2 + a_c) * 8);
+      }
+#pragma unroll
+      for (int rn = 0; rn < 4; ++rn) {
+        const int r = b_r + rn * 8, c = moe_ffn_swiz_c(r, k16 * 2 + b_c);
+        uint32_t rb[2];
+        ff_async_ldm::ldsm_x2(rb, cbg + r * BK + c * 8);
+        moe_ffn_mma_m16n8k16_bf16(g_acc[0][rn], ra[0], rb);
+        moe_ffn_mma_m16n8k16_bf16(g_acc[1][rn], ra[1], rb);
+        ff_async_ldm::ldsm_x2(rb, cbu + r * BK + c * 8);
+        moe_ffn_mma_m16n8k16_bf16(u_acc[0][rn], ra[0], rb);
+        moe_ffn_mma_m16n8k16_bf16(u_acc[1][rn], ra[1], rb);
+      }
+    }
+  }
+  const int gr = wm * 32 + (lane >> 2), gc = n0 + wn * 32 + (lane & 3) * 2;
+  const long long sub_off = (long long)start - sub_base;
+#pragma unroll
+  for (int rm = 0; rm < 2; ++rm) {
+    const int row0 = gr + rm * 16, row1 = row0 + 8;
+#pragma unroll
+    for (int rn = 0; rn < 4; ++rn) {
+      const int col = gc + rn * 8;
+      if (row0 < count) *reinterpret_cast<uint32_t*>(h_out + (sub_off + row0) * inter + col) =
+          ff_async_ldm::pack_bf16x2(moe_ffn_swiglu_clamped(g_acc[rm][rn][0], u_acc[rm][rn][0]),
+                                    moe_ffn_swiglu_clamped(g_acc[rm][rn][1], u_acc[rm][rn][1]));
+      if (row1 < count) *reinterpret_cast<uint32_t*>(h_out + (sub_off + row1) * inter + col) =
+          ff_async_ldm::pack_bf16x2(moe_ffn_swiglu_clamped(g_acc[rm][rn][2], u_acc[rm][rn][2]),
+                                    moe_ffn_swiglu_clamped(g_acc[rm][rn][3], u_acc[rm][rn][3]));
+    }
+  }
+#endif
+}
+
+// Stage 2 (sm_80+ BF16): down -> BF16 round * prob -> contrib[pass_rows, 512] F32.
+// BM=128, BN=128, BK=32, 3-stage cp.async, 49,152 B dynamic shared. width 512, inter % 64 == 0.
+extern "C" __global__ __launch_bounds__(256, 2) void moe_head_expert_ffn_down_prob_sm80(
+    const __nv_bfloat16* __restrict__ h_in, const __nv_bfloat16* __restrict__ w_down,
+    const int* __restrict__ tile_entry, const int* __restrict__ tile_start,
+    const int* __restrict__ tile_count, const float* __restrict__ prob,
+    const int* __restrict__ row, float* __restrict__ contrib, long long sub_base,
+    long long pass_base, int width, int inter) {
+#if defined(__HIP__) || !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
+  __trap();
+#else
+  using E = __nv_bfloat16;
+  constexpr int BM = 128, BN = 128, BK = 32, ST = 3, WIDTH = 512;
+  if (blockDim.x != 256 || width != WIDTH || inter < 64 || inter % 64 ||
+      (int)gridDim.y != WIDTH / BN) { __trap(); return; }
+  const int entry = tile_entry[blockIdx.x], start = tile_start[blockIdx.x], count = tile_count[blockIdx.x];
+  if (count < 1 || count > BM || entry < 0 || (long long)start < sub_base ||
+      (long long)start < pass_base) { __trap(); return; }
+  extern __shared__ __align__(128) unsigned char smem[];
+  E *s_a = reinterpret_cast<E*>(smem), *s_b = s_a + ST * BM * BK;
+  const int t = threadIdx.x, warp = t >> 5, lane = t & 31, wm = warp >> 2, wn = warp & 3;
+  const int n0 = (int)blockIdx.y * BN, k_steps = inter / BK;
+  const E* h_base = h_in + ((long long)start - sub_base) * inter;
+  const E* wd_base = w_down + ((long long)entry * WIDTH + n0) * inter;
+  const int r0 = t >> 2, c_cp = t & 3;
+  const int sc0 = moe_ffn_swiz_c(r0, c_cp), sc1 = moe_ffn_swiz_c(r0 + 64, c_cp);
+  const int sz0 = r0 < count ? 16 : 0, sz1 = r0 + 64 < count ? 16 : 0;
+  const E* ha0 = h_base + (r0 < count ? (long long)r0 * inter : 0ll);
+  const E* ha1 = h_base + (r0 + 64 < count ? (long long)(r0 + 64) * inter : 0ll);
+  const E *wb0 = wd_base + (long long)r0 * inter, *wb1 = wd_base + (long long)(r0 + 64) * inter;
+  auto issue = [&](int s, int k0) {
+    ff_async_ldm::cp16(s_a + (s * BM + r0) * BK + sc0 * 8, ha0 + k0 + c_cp * 8, sz0);
+    ff_async_ldm::cp16(s_a + (s * BM + r0 + 64) * BK + sc1 * 8, ha1 + k0 + c_cp * 8, sz1);
+    ff_async_ldm::cp16(s_b + (s * BN + r0) * BK + sc0 * 8, wb0 + k0 + c_cp * 8, 16);
+    ff_async_ldm::cp16(s_b + (s * BN + r0 + 64) * BK + sc1 * 8, wb1 + k0 + c_cp * 8, 16);
+  };
+  float y_acc[4][4][4] = {};
+#pragma unroll
+  for (int s = 0; s < ST - 1; ++s) { issue(s, s * BK); ff_async_ldm::cp_async_commit(); }
+  const int a_r = wm * 64 + (lane & 15), a_c = lane >> 4, b_r = wn * 32 + (lane & 7), b_c = (lane >> 3) & 1;
+  for (int step = 0; step < k_steps; ++step) {
+    ff_async_ldm::cp_async_wait_group<ST - 2>();
+    __syncthreads();
+    const int next = step + ST - 1;
+    if (next < k_steps) issue(next % ST, next * BK);
+    ff_async_ldm::cp_async_commit();
+    const int cur = step % ST;
+    const E *ca = s_a + cur * BM * BK, *cb = s_b + cur * BN * BK;
+#pragma unroll
+    for (int k16 = 0; k16 < 2; ++k16) {
+      uint32_t rb[4][2];
+#pragma unroll
+      for (int rn = 0; rn < 4; ++rn) {
+        const int r = b_r + rn * 8;
+        ff_async_ldm::ldsm_x2(rb[rn], cb + r * BK + moe_ffn_swiz_c(r, k16 * 2 + b_c) * 8);
+      }
+#pragma unroll
+      for (int rm = 0; rm < 4; ++rm) {
+        uint32_t ra[4];
+        const int r = a_r + rm * 16;
+        ff_async_ldm::ldsm_x4(ra, ca + r * BK + moe_ffn_swiz_c(r, k16 * 2 + a_c) * 8);
+#pragma unroll
+        for (int rn = 0; rn < 4; ++rn) moe_ffn_mma_m16n8k16_bf16(y_acc[rm][rn], ra, rb[rn]);
+      }
+    }
+  }
+  const int gr = wm * 64 + (lane >> 2), gc = n0 + wn * 32 + (lane & 3) * 2;
+  const long long pass_off = (long long)start - pass_base;
+#pragma unroll
+  for (int rm = 0; rm < 4; ++rm) {
+    const int row0 = gr + rm * 16, row1 = row0 + 8;
+    const float p0 = row0 < count ? prob[row[start + row0]] : 0.0f;
+    const float p1 = row1 < count ? prob[row[start + row1]] : 0.0f;
+#pragma unroll
+    for (int rn = 0; rn < 4; ++rn) {
+      const int col = gc + rn * 8;
+      if (row0 < count) *reinterpret_cast<float2*>(contrib + (pass_off + row0) * WIDTH + col) = make_float2(
+          __bfloat162float(__float2bfloat16_rn(y_acc[rm][rn][0])) * p0,
+          __bfloat162float(__float2bfloat16_rn(y_acc[rm][rn][1])) * p0);
+      if (row1 < count) *reinterpret_cast<float2*>(contrib + (pass_off + row1) * WIDTH + col) = make_float2(
+          __bfloat162float(__float2bfloat16_rn(y_acc[rm][rn][2])) * p1,
+          __bfloat162float(__float2bfloat16_rn(y_acc[rm][rn][3])) * p1);
     }
   }
 #endif

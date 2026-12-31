@@ -328,7 +328,7 @@ fn forward_bytes_and_streamed_reservation_match_official_spec() -> Result<()> {
             split_merge: Some(8192),
         },
     };
-    let shape = WorkShape::of(&spec);
+    let shape = WorkShape::of(&spec, None);
     let page = 2 << 20;
     let dense = streamed_layer_bytes(&spec, 0, page);
     let moe = streamed_layer_bytes(&spec, 2, page);
@@ -364,13 +364,14 @@ fn forward_bytes_and_streamed_reservation_match_official_spec() -> Result<()> {
             host_reserve: 0,
             alignment: 4096,
             unified,
+            expert_sub: None,
         };
         let min = budget.minimum(&spec, rows, 1)?;
         assert_eq!(budget.select(&spec, rows, min)?.0, 1);
         assert!(budget.select(&spec, rows, (min.0 - 1, min.1)).is_err());
         assert!(budget.select(&spec, rows, (min.0, min.1 - 1)).is_err());
         let full = budget.minimum(&spec, rows, 64)?;
-        let keep = forward_reservation_bytes(&spec, page, rows, stream, 64)?;
+        let keep = forward_reservation_bytes(&spec, page, rows, stream, 64, None)?;
         assert_eq!(
             full.0 - keep,
             (768 << 20) + if unified { 0 } else { 2 * page } + map(2, budget.largest(&spec))
@@ -394,9 +395,28 @@ fn forward_bytes_and_streamed_reservation_match_official_spec() -> Result<()> {
             work
         );
         assert_eq!(
-            forward_plan(&spec, page, counts, stream, 64, Some(usize::MAX))?.0,
+            forward_plan(&spec, page, counts, stream, 64, Some(usize::MAX), None)?.0,
             peak
         );
+        let add = |cap: usize, extra: usize| {
+            let expected = if counts[0] == 30_464 {
+                work
+            } else {
+                work + extra
+            };
+            assert_eq!(
+                layer_work_bytes(
+                    rows,
+                    WorkShape::of(&spec, Some(cap)),
+                    64,
+                    ALIGN,
+                    Blocks::whole(rows)
+                ),
+                expected
+            );
+        };
+        add(expert_sub_rows(72 << 20, 128, 2048), 32 << 20);
+        add(expert_sub_rows(4 << 20, 48, 2048), 12 << 20);
     }
     assert_eq!(
         layer_work_bytes(57_818, shape, 256, ALIGN, Blocks::whole(57_818)),
@@ -413,9 +433,9 @@ fn forward_bytes_and_streamed_reservation_match_official_spec() -> Result<()> {
     ] {
         let counts = [video, audio, 256];
         let n = video + audio + 256;
-        let fit = |available| forward_plan(&spec, page, counts, stream, 64, Some(available));
+        let fit = |available| forward_plan(&spec, page, counts, stream, 64, Some(available), None);
         assert_eq!(
-            forward_reservation_bytes(&spec, page, counts, stream, 64)?,
+            forward_reservation_bytes(&spec, page, counts, stream, 64, None)?,
             need
         );
         assert_eq!(fit(need)?.0, need);
@@ -430,25 +450,137 @@ fn forward_bytes_and_streamed_reservation_match_official_spec() -> Result<()> {
             assert_eq!(n % blocks.query, 6303);
         }
     }
-    assert!(forward_reservation_bytes(&spec, page, [usize::MAX, 1, 0], stream, 64).is_err());
-    assert!(forward_reservation_bytes(&spec, page, [i32::MAX as usize, 0, 0], stream, 64).is_err());
+    assert!(forward_reservation_bytes(&spec, page, [usize::MAX, 1, 0], stream, 64, None).is_err());
+    assert!(
+        forward_reservation_bytes(&spec, page, [i32::MAX as usize, 0, 0], stream, 64, None)
+            .is_err()
+    );
     Ok(())
 }
 
-/// `moe_head_expert_ffn_t32` (32-assignment tiles) against `moe_head_expert_ffn` (16) on 70
-/// assignments of one slot (`width = 512`, 2-tensor `[out, in]` weights, F32 contributions):
-/// every contribution bit-identical on `inter = 512` (all architectures) and `inter = 2048`
-/// (sm80+ official width).
+/// CPU unit test of `expert_sub_rows` across 4090, A4000, A100, and small-budget clamps.
+#[test]
+fn expert_sub_rows_scales_with_device_l2_and_sms() {
+    assert_eq!(expert_sub_rows(72 << 20, 128, 2048).min(230_912), 8192);
+    assert_eq!(expert_sub_rows(4 << 20, 48, 2048).min(230_912), 3072);
+    assert_eq!(expert_sub_rows(40 << 20, 108, 2048).min(230_912), 6912);
+    assert_eq!(expert_sub_rows(72 << 20, 128, 128).min(32), 32);
+    assert_eq!(expert_sub_rows(72 << 20, 128, 2048).min(128), 128);
+}
+
+fn run_two_kernel_sm80(
+    s: &Arc<CudaStream>,
+    module: &Arc<CudaModule>,
+    (x, gate_up, down): (&CudaSlice<u16>, &CudaSlice<u16>, &CudaSlice<u16>),
+    (token, prob, row): (&CudaSlice<i32>, &CudaSlice<f32>, &CudaSlice<i32>),
+    slot_counts: &[(usize, usize)],
+    (heads, experts, inter, sub_rows, gate_shift): (usize, usize, usize, usize, usize),
+) -> Result<Vec<f32>> {
+    let f_gu = module.load_function("moe_head_expert_ffn_gate_up_act_sm80")?;
+    let f_dn = module.load_function("moe_head_expert_ffn_down_prob_sm80")?;
+    let smem = u32::try_from(EXPERT_SM80_SHARED)?;
+    crate::backend::gpu::set_max_dynamic_shared_bytes(&f_gu, smem)?;
+    crate::backend::gpu::set_max_dynamic_shared_bytes(&f_dn, smem)?;
+    let total: usize = slot_counts.iter().map(|&(_, c)| c).sum();
+    let mut h_buf = s.alloc_zeros::<u16>(sub_rows * inter)?;
+    let mut contrib = s.alloc_zeros::<f32>(total * EXPERT_WIDTH)?;
+    let mut sub_tiles = Vec::new();
+    let (mut t_slot, mut t_entry, mut t_start, mut t_count) = (vec![], vec![], vec![], vec![]);
+    let (mut pos, mut sub_base, mut sub_mark) = (0usize, 0usize, 0usize);
+    for (entry, &(slot, c)) in slot_counts.iter().enumerate() {
+        let mut a = pos;
+        while a < pos + c {
+            let n = (pos + c - a).min(EXPERT_TILE_SM80);
+            if a + n - sub_base > sub_rows {
+                sub_tiles.push((sub_mark, t_slot.len() - sub_mark, sub_base));
+                sub_mark = t_slot.len();
+                sub_base = a;
+            }
+            t_slot.push(i32::try_from(slot)?);
+            t_entry.push(i32::try_from(entry)?);
+            t_start.push(i32::try_from(a)?);
+            t_count.push(i32::try_from(n)?);
+            a += n;
+        }
+        pos += c;
+    }
+    if t_slot.len() > sub_mark {
+        sub_tiles.push((sub_mark, t_slot.len() - sub_mark, sub_base));
+    }
+    let (ds, de) = (s.clone_htod(&t_slot)?, s.clone_htod(&t_entry)?);
+    let (dst, dc) = (s.clone_htod(&t_start)?, s.clone_htod(&t_count)?);
+    let gate_ptr = ptr(gate_up, s) + (gate_shift * 2) as u64;
+    for (mark, tiles, sb) in sub_tiles {
+        let off = (mark * 4) as u64;
+        unsafe {
+            s.launch_builder(&f_gu)
+                .arg(&ptr(x, s))
+                .arg(&gate_ptr)
+                .arg(&(ptr(&ds, s) + off))
+                .arg(&(ptr(&de, s) + off))
+                .arg(&(ptr(&dst, s) + off))
+                .arg(&(ptr(&dc, s) + off))
+                .arg(&ptr(token, s))
+                .arg(&ptr_mut(&mut h_buf, s))
+                .arg(&i64::try_from(sb)?)
+                .arg(&i32::try_from(heads)?)
+                .arg(&i32::try_from(experts)?)
+                .arg(&(EXPERT_WIDTH as i32))
+                .arg(&i32::try_from(inter)?)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(tiles)?, u32::try_from(inter / 64)?, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: smem,
+                })?;
+            s.launch_builder(&f_dn)
+                .arg(&ptr(&h_buf, s))
+                .arg(&ptr(down, s))
+                .arg(&(ptr(&de, s) + off))
+                .arg(&(ptr(&dst, s) + off))
+                .arg(&(ptr(&dc, s) + off))
+                .arg(&ptr(prob, s))
+                .arg(&ptr(row, s))
+                .arg(&ptr_mut(&mut contrib, s))
+                .arg(&i64::try_from(sb)?)
+                .arg(&0i64)
+                .arg(&(EXPERT_WIDTH as i32))
+                .arg(&i32::try_from(inter)?)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(tiles)?, 4, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: smem,
+                })?;
+        }
+    }
+    Ok(s.clone_dtoh(&contrib)?)
+}
+
+/// `moe_head_expert_ffn_t32` against the CPU reference on 70 assignments of one slot (`width = 512`,
+/// 2-tensor `[out, in]` weights, F32 contributions) on `inter = 512` (all architectures) and
+/// `inter = 2048` (sm80+ official width).
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
-fn expert_ffn_t32_matches_the_16_row_kernel() -> Result<()> {
-    use crate::backend::gpu::{LaunchConfig, PushKernelArg};
+fn expert_ffn_t32_matches_cpu_reference() -> Result<()> {
     crate::test_support::gpu_window("GPU window not acknowledged")?;
+    const REF_LIMIT: f64 = 5.0e-4;
     let (width, count) = (EXPERT_WIDTH, 70usize);
     let device = crate::backend::gpu::Device::new(0)?;
     let fp16 = device.info.arch.fp16_stored_half();
     let s = &device.stream;
+    let total_smem = EXPERT_SM80_SHARED + EXPERT_SM80_STATIC_SHARED;
+    ensure!(
+        total_smem <= device.info.optin_shared_bytes,
+        "sm80 expert FFN needs {total_smem} shared bytes, device allows {}",
+        device.info.optin_shared_bytes
+    );
     let module = crate::backend::gpu::cubin::module(&device.ctx, "moe_ffn")?;
+    let round16 = |v: f32| -> f32 {
+        if fp16 {
+            half::f16::from_f32(v).to_f32()
+        } else {
+            bf16::from_f32(v).to_f32()
+        }
+    };
     let inters: &[usize] = if fp16 { &[512] } else { &[512, 2048] };
     for &inter in inters {
         let mut state = 0x1234_5678u32 ^ (inter as u32);
@@ -456,95 +588,302 @@ fn expert_ffn_t32_matches_the_16_row_kernel() -> Result<()> {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             ((state >> 24) as f32 - 128.0) / 128.0 * scale
         };
-        let mut values = |n: usize, scale: f32| -> Vec<u16> {
-            (0..n)
-                .map(|_| {
-                    let v = next(scale);
-                    if fp16 {
-                        half::f16::from_f32(v).to_bits()
-                    } else {
-                        bf16::from_f32(v).to_bits()
-                    }
-                })
-                .collect()
+        let mut values = |n: usize, scale: f32| -> (Vec<u16>, Vec<f32>) {
+            let mut bits = Vec::with_capacity(n);
+            let mut vals = Vec::with_capacity(n);
+            for _ in 0..n {
+                let v = next(scale);
+                if fp16 {
+                    let h = half::f16::from_f32(v);
+                    bits.push(h.to_bits());
+                    vals.push(h.to_f32());
+                } else {
+                    let h = bf16::from_f32(v);
+                    bits.push(h.to_bits());
+                    vals.push(h.to_f32());
+                }
+            }
+            (bits, vals)
         };
-        let x = s.clone_htod(&values(count * width, 1.0))?;
-        let gate_up = s.clone_htod(&values(2 * inter * width, 0.04))?;
-        let down = s.clone_htod(&values(width * inter, 0.03))?;
+        let (x_bits, x_f32) = values(count * width, 1.0);
+        let (gu_bits, gu_f32) = values(2 * inter * width, 0.04);
+        let (dn_bits, dn_f32) = values(width * inter, 0.03);
+        let prob_host: Vec<f32> = (0..count).map(|i| 0.5 + i as f32 / 256.0).collect();
+        let (wg, wu) = gu_f32.split_at(inter * width);
+        let mut ref_out = vec![0.0f64; count * width];
+        let mut h_row = vec![0.0f32; inter];
+        for a in 0..count {
+            let xr = &x_f32[a * width..(a + 1) * width];
+            for j in 0..inter {
+                let (mut g, mut u) = (0.0f32, 0.0f32);
+                let (wgr, wur) = (
+                    &wg[j * width..(j + 1) * width],
+                    &wu[j * width..(j + 1) * width],
+                );
+                for k in 0..width {
+                    g += xr[k] * wgr[k];
+                    u += xr[k] * wur[k];
+                }
+                let gq = round16(g).min(SWIGLU_LIMIT);
+                let uq = round16(u).clamp(-SWIGLU_LIMIT, SWIGLU_LIMIT);
+                h_row[j] =
+                    round16(gq * (1.0 / (1.0 + (-SWIGLU_ALPHA * gq).exp())) * (uq + SWIGLU_OFFSET));
+            }
+            for o in 0..width {
+                let wdr = &dn_f32[o * inter..(o + 1) * inter];
+                let mut acc = 0.0f32;
+                for j in 0..inter {
+                    acc += h_row[j] * wdr[j];
+                }
+                ref_out[a * width + o] = f64::from(round16(acc) * prob_host[a]);
+            }
+        }
+        let x = s.clone_htod(&x_bits)?;
+        let gate_up = s.clone_htod(&gu_bits)?;
+        let down = s.clone_htod(&dn_bits)?;
         let token = s.clone_htod(&(0..count as i32).collect::<Vec<_>>())?;
         let row = s.clone_htod(&(0..count as i32).collect::<Vec<_>>())?;
-        let prob = s.clone_htod(
-            &(0..count)
-                .map(|i| 0.5 + i as f32 / 256.0)
-                .collect::<Vec<_>>(),
-        )?;
-        let run = |name: &str, tile: usize, smem: u32| -> Result<Vec<f32>> {
-            let function = module.load_function(name)?;
-            crate::backend::gpu::set_max_dynamic_shared_bytes(&function, smem)?;
-            let starts: Vec<i32> = (0..count).step_by(tile).map(|a| a as i32).collect();
-            let counts: Vec<i32> = starts
-                .iter()
-                .map(|&a| (count - a as usize).min(tile) as i32)
-                .collect();
-            let n = starts.len();
-            let (slots, entries) = (s.clone_htod(&vec![0i32; n])?, s.clone_htod(&vec![0i32; n])?);
-            let (starts, counts) = (s.clone_htod(&starts)?, s.clone_htod(&counts)?);
-            let mut contrib = s.alloc_zeros::<f32>(count * width)?;
-            unsafe {
-                s.launch_builder(&function)
-                    .arg(&x)
-                    .arg(&gate_up)
-                    .arg(&down)
-                    .arg(&slots)
-                    .arg(&entries)
-                    .arg(&starts)
-                    .arg(&counts)
-                    .arg(&token)
-                    .arg(&prob)
-                    .arg(&row)
-                    .arg(&mut contrib)
-                    .arg(&0i64)
-                    .arg(&1i32)
-                    .arg(&1i32)
-                    .arg(&(width as i32))
-                    .arg(&(inter as i32))
-                    .launch(LaunchConfig {
-                        grid_dim: (n as u32, 1, 1),
-                        block_dim: (256, 1, 1),
-                        shared_mem_bytes: smem,
-                    })?;
-            }
-            Ok(s.clone_dtoh(&contrib)?)
-        };
-        let narrow_smem = ((16 * width + 16 * inter) * 2 + 8 * 2 * 256 * 4) as u32;
-        let (narrow, wide) = (
-            run("moe_head_expert_ffn", 16, narrow_smem)?,
-            run(
-                "moe_head_expert_ffn_t32",
-                EXPERT_TILE,
-                u32::try_from(expert_shared_bytes())?,
-            )?,
-        );
-        let differing = narrow
+        let prob = s.clone_htod(&prob_host)?;
+        let function = module.load_function("moe_head_expert_ffn_t32")?;
+        let smem = u32::try_from(expert_shared_bytes())?;
+        crate::backend::gpu::set_max_dynamic_shared_bytes(&function, smem)?;
+        let starts: Vec<i32> = (0..count).step_by(EXPERT_TILE).map(|a| a as i32).collect();
+        let counts: Vec<i32> = starts
             .iter()
-            .zip(&wide)
-            .filter(|(a, b)| a.to_bits() != b.to_bits())
-            .count();
+            .map(|&a| (count - a as usize).min(EXPERT_TILE) as i32)
+            .collect();
+        let n = starts.len();
+        let (slots, entries) = (s.clone_htod(&vec![0i32; n])?, s.clone_htod(&vec![0i32; n])?);
+        let (starts, counts) = (s.clone_htod(&starts)?, s.clone_htod(&counts)?);
+        let mut contrib = s.alloc_zeros::<f32>(count * width)?;
+        unsafe {
+            s.launch_builder(&function)
+                .arg(&x)
+                .arg(&gate_up)
+                .arg(&down)
+                .arg(&slots)
+                .arg(&entries)
+                .arg(&starts)
+                .arg(&counts)
+                .arg(&token)
+                .arg(&prob)
+                .arg(&row)
+                .arg(&mut contrib)
+                .arg(&0i64)
+                .arg(&1i32)
+                .arg(&1i32)
+                .arg(&(width as i32))
+                .arg(&(inter as i32))
+                .launch(LaunchConfig {
+                    grid_dim: (n as u32, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: smem,
+                })?;
+        }
+        let wide = s.clone_dtoh(&contrib)?;
+        let (rel, max) = f32_distance(&wide, &ref_out);
         let nonzero = wide.iter().filter(|&&v| v != 0.0).count();
         let finite = wide.iter().all(|v| v.is_finite());
+        let ok = rel <= REF_LIMIT && nonzero > 0 && finite;
         println!(
-            "EXPERT_FFN_T32 fp16={fp16} inter={inter} values={} differing={differing} nonzero={nonzero} finite={finite} {}",
+            "EXPERT_FFN_T32 fp16={fp16} inter={inter} values={} rel_l2={rel:.4e} max_abs={max:.4e} nonzero={nonzero} finite={finite} {}",
             wide.len(),
-            if differing == 0 && nonzero > 0 && finite {
+            if ok { "PASS" } else { "FAIL" }
+        );
+        ensure!(
+            ok,
+            "inter={inter}: rel_l2={rel:.4e} exceeds {REF_LIMIT:.4e} ({nonzero} nonzero, finite={finite})"
+        );
+    }
+    Ok(())
+}
+
+/// Two-kernel sm_80+ BF16 expert FFN against `moe_head_expert_ffn_t32`: bitwise identical
+/// (`differing == 0`), 0 B local spill, empty-slot / 1 / 127 / 128 / 129 / sub_rows±1 / 8191-8193
+/// boundaries, and shifted-weight negative control.
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
+fn expert_ffn_sm80_two_kernel_matches_t32() -> Result<()> {
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let device = crate::backend::gpu::Device::new(0)?;
+    if device.info.arch.fp16_stored_half() {
+        println!("EXPERT_FFN_SM80 skipped fp16=true PASS");
+        return Ok(());
+    }
+    let s = &device.stream;
+    let total_smem = EXPERT_SM80_SHARED + EXPERT_SM80_STATIC_SHARED;
+    ensure!(
+        total_smem <= device.info.optin_shared_bytes,
+        "sm80 expert FFN needs {total_smem} shared bytes, device allows {}",
+        device.info.optin_shared_bytes
+    );
+    let module = crate::backend::gpu::cubin::module(&device.ctx, "moe_ffn")?;
+    for name in [
+        "moe_head_expert_ffn_gate_up_act_sm80",
+        "moe_head_expert_ffn_down_prob_sm80",
+    ] {
+        let f = module.load_function(name)?;
+        let mut local = 0i32;
+        let mut regs = 0i32;
+        unsafe {
+            cudarc::driver::sys::cuFuncGetAttribute(
+                &mut local,
+                cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES,
+                f.cu_function(),
+            )
+            .result()?;
+            cudarc::driver::sys::cuFuncGetAttribute(
+                &mut regs,
+                cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_NUM_REGS,
+                f.cu_function(),
+            )
+            .result()?;
+        }
+        println!("EXPERT_FFN_SM80_ATTR kernel={name} regs={regs} local_bytes={local}");
+        ensure!(local == 0, "{name} spilled {local} local bytes");
+    }
+    let f_t32 = module.load_function("moe_head_expert_ffn_t32")?;
+    let t32_smem = u32::try_from(expert_shared_bytes())?;
+    crate::backend::gpu::set_max_dynamic_shared_bytes(&f_t32, t32_smem)?;
+
+    let (heads, experts, n_tokens) = (2usize, 8usize, 256usize);
+    let mut state = 0x51a7_beefu32;
+    let mut next_bf16 = |n: usize, scale: f32| -> Vec<u16> {
+        (0..n)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let v = ((state >> 24) as f32 - 128.0) / 128.0 * scale;
+                bf16::from_f32(v).to_bits()
+            })
+            .collect()
+    };
+    let x = s.clone_htod(&next_bf16(n_tokens * heads * EXPERT_WIDTH, 1.0))?;
+    let dev_sub = expert_sub_rows(device.info.l2_bytes, device.info.sms, 2048).min(230_912);
+    let mut cases = vec![
+        (
+            512,
+            256,
+            vec![(0, 1), (1, 0), (2, 127), (3, 128), (4, 129), (5, 0), (9, 3)],
+        ),
+        (2048, dev_sub, vec![(0, dev_sub - 1)]),
+        (2048, dev_sub, vec![(0, dev_sub)]),
+        (2048, dev_sub, vec![(0, dev_sub + 1)]),
+    ];
+    if dev_sub != 8192 {
+        cases.extend([
+            (2048, 8192, vec![(0, 8191)]),
+            (2048, 8192, vec![(0, 8192)]),
+            (2048, 8192, vec![(0, 8193)]),
+        ]);
+    }
+    for (idx, (inter, sub_rows, slots)) in cases.iter().enumerate() {
+        let total: usize = slots.iter().map(|&(_, c)| c).sum();
+        let entries = slots.len();
+        let gate_up = s.clone_htod(&next_bf16(entries * 2 * inter * EXPERT_WIDTH + 16, 0.04))?;
+        let down = s.clone_htod(&next_bf16(entries * EXPERT_WIDTH * inter, 0.03))?;
+        let token = s.clone_htod(
+            &(0..total)
+                .map(|i| ((i * 73 + 7) % n_tokens) as i32)
+                .collect::<Vec<_>>(),
+        )?;
+        let row = s.clone_htod(&(0..total as i32).collect::<Vec<_>>())?;
+        let prob = s.clone_htod(
+            &(0..total)
+                .map(|i| 0.5 + (i % 64) as f32 / 128.0)
+                .collect::<Vec<_>>(),
+        )?;
+        let (mut s32, mut e32, mut st32, mut c32) = (vec![], vec![], vec![], vec![]);
+        let mut pos = 0usize;
+        for (entry, &(slot, c)) in slots.iter().enumerate() {
+            let mut a = pos;
+            while a < pos + c {
+                let n = (pos + c - a).min(EXPERT_TILE);
+                s32.push(i32::try_from(slot)?);
+                e32.push(i32::try_from(entry)?);
+                st32.push(i32::try_from(a)?);
+                c32.push(i32::try_from(n)?);
+                a += n;
+            }
+            pos += c;
+        }
+        let (ds, de) = (s.clone_htod(&s32)?, s.clone_htod(&e32)?);
+        let (dst, dc) = (s.clone_htod(&st32)?, s.clone_htod(&c32)?);
+        let mut ref_dev = s.alloc_zeros::<f32>(total * EXPERT_WIDTH)?;
+        unsafe {
+            s.launch_builder(&f_t32)
+                .arg(&x)
+                .arg(&gate_up)
+                .arg(&down)
+                .arg(&ds)
+                .arg(&de)
+                .arg(&dst)
+                .arg(&dc)
+                .arg(&token)
+                .arg(&prob)
+                .arg(&row)
+                .arg(&mut ref_dev)
+                .arg(&0i64)
+                .arg(&i32::try_from(heads)?)
+                .arg(&i32::try_from(experts)?)
+                .arg(&(EXPERT_WIDTH as i32))
+                .arg(&i32::try_from(*inter)?)
+                .launch(LaunchConfig {
+                    grid_dim: (u32::try_from(s32.len())?, 1, 1),
+                    block_dim: (256, 1, 1),
+                    shared_mem_bytes: t32_smem,
+                })?;
+        }
+        let reference = s.clone_dtoh(&ref_dev)?;
+        let got = run_two_kernel_sm80(
+            s,
+            &module,
+            (&x, &gate_up, &down),
+            (&token, &prob, &row),
+            slots,
+            (heads, experts, *inter, *sub_rows, 0),
+        )?;
+        let diff = reference
+            .iter()
+            .zip(&got)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        let nonzero = got.iter().filter(|&&v| v != 0.0).count();
+        let finite = got.iter().all(|v| v.is_finite());
+        println!(
+            "EXPERT_FFN_SM80 case={idx} inter={inter} sub_rows={sub_rows} total={total} differing={diff} nonzero={nonzero} finite={finite} {}",
+            if diff == 0 && nonzero > 0 && finite {
                 "PASS"
             } else {
                 "FAIL"
             }
         );
         ensure!(
-            differing == 0 && nonzero > 0 && finite,
-            "inter={inter}: {differing} contributions differ ({nonzero} nonzero, finite={finite})"
+            diff == 0 && nonzero > 0 && finite,
+            "case={idx} inter={inter} total={total}: {diff} differing"
         );
+        if idx == 0 {
+            let bad = run_two_kernel_sm80(
+                s,
+                &module,
+                (&x, &gate_up, &down),
+                (&token, &prob, &row),
+                slots,
+                (heads, experts, *inter, *sub_rows, 16),
+            )?;
+            let bad_diff = reference
+                .iter()
+                .zip(&bad)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            println!(
+                "EXPERT_FFN_SM80_NEG_CTRL differing={bad_diff} {}",
+                if bad_diff > 0 { "PASS" } else { "FAIL" }
+            );
+            ensure!(
+                bad_diff > 0,
+                "shifted-weight negative control matched reference"
+            );
+        }
     }
     Ok(())
 }
@@ -643,9 +982,9 @@ fn route_heads_rows_match_the_frozen_outputs() -> Result<()> {
 
 /// Exact publisher-order CPU reference for one expert FFN slot (`x @ w_gate^T` and `x @ w_up^T`
 /// each rounded to 16-bit storage before clamped SwiGLU7, `h` rounded to 16-bit, `h @ w_down^T`
-/// rounded to 16-bit, then multiplied by F32 `prob`), tested against both `moe_head_expert_ffn`
-/// and `moe_head_expert_ffn_t32` on exact dyadic inputs whose `gate`/`up` sums sit just below a
-/// 16-bit rounding midpoint (omitting gate/up rounding shifts output by ~6e-3, exceeding `5e-4`).
+/// rounded to 16-bit, then multiplied by F32 `prob`), tested against `moe_head_expert_ffn_t32`
+/// and (on sm80+) the two-kernel sm80 path on exact dyadic inputs whose `gate`/`up` sums sit just
+/// below a 16-bit rounding midpoint (omitting gate/up rounding shifts output by ~6e-3, > `5e-4`).
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
 fn expert_ffn_t32_matches_publisher_rounding_reference() -> Result<()> {
@@ -734,18 +1073,15 @@ fn expert_ffn_t32_matches_publisher_rounding_reference() -> Result<()> {
     let prob = s.clone_htod(&prob_host)?;
     let module = crate::backend::gpu::cubin::module(&device.ctx, "moe_ffn")?;
 
-    let narrow_smem = ((16 * width + 16 * inter) * 2 + 8 * 2 * 256 * 4) as u32;
     let wide_smem = u32::try_from(expert_shared_bytes())?;
-    for (name, tile, smem) in [
-        ("moe_head_expert_ffn", 16usize, narrow_smem),
-        ("moe_head_expert_ffn_t32", EXPERT_TILE, wide_smem),
-    ] {
+    {
+        let name = "moe_head_expert_ffn_t32";
         let function = module.load_function(name)?;
-        crate::backend::gpu::set_max_dynamic_shared_bytes(&function, smem)?;
-        let starts: Vec<i32> = (0..count).step_by(tile).map(|a| a as i32).collect();
+        crate::backend::gpu::set_max_dynamic_shared_bytes(&function, wide_smem)?;
+        let starts: Vec<i32> = (0..count).step_by(EXPERT_TILE).map(|a| a as i32).collect();
         let counts: Vec<i32> = starts
             .iter()
-            .map(|&a| (count - a as usize).min(tile) as i32)
+            .map(|&a| (count - a as usize).min(EXPERT_TILE) as i32)
             .collect();
         let n = starts.len();
         let (slots, entries) = (s.clone_htod(&vec![0i32; n])?, s.clone_htod(&vec![0i32; n])?);
@@ -772,7 +1108,7 @@ fn expert_ffn_t32_matches_publisher_rounding_reference() -> Result<()> {
                 .launch(LaunchConfig {
                     grid_dim: (n as u32, 1, 1),
                     block_dim: (256, 1, 1),
-                    shared_mem_bytes: smem,
+                    shared_mem_bytes: wide_smem,
                 })?;
         }
         let got = s.clone_dtoh(&contrib)?;
@@ -785,6 +1121,26 @@ fn expert_ffn_t32_matches_publisher_rounding_reference() -> Result<()> {
         ensure!(
             ok,
             "{name} rel_l2={rel:.4e} exceeds frozen limit {REF_LIMIT:.4e}"
+        );
+    }
+    if !fp16 {
+        let got = run_two_kernel_sm80(
+            s,
+            &module,
+            (&x_dev, &gate_up_dev, &down_dev),
+            (&token, &prob, &row),
+            &[(0, count)],
+            (1, 1, inter, count, 0),
+        )?;
+        let (rel, max) = f32_distance(&got, &ref_out);
+        let ok = rel <= REF_LIMIT;
+        println!(
+            "EXPERT_FFN_ROUNDING_REF kernel=moe_head_expert_ffn_sm80 fp16={fp16} rel_l2={rel:.4e} max_abs={max:.4e} limit={REF_LIMIT:.4e} {}",
+            if ok { "PASS" } else { "FAIL" }
+        );
+        ensure!(
+            ok,
+            "moe_head_expert_ffn_sm80 rel_l2={rel:.4e} exceeds frozen limit {REF_LIMIT:.4e}"
         );
     }
     Ok(())
@@ -1075,7 +1431,7 @@ fn streamed_weights_match_the_resident_weights() -> Result<()> {
         for placement in [Placement::Pinned, Placement::Disk] {
             let l = Layer::load(rt.clone(), source, &dir, (layer, placement))?;
             let data = if let Home::Disk(files) = &l.home {
-                let (budget, _) = SupplyBudget::detect(&rt.device, &dir)?;
+                let (budget, _) = SupplyBudget::detect(&rt.device, &dir, spec.moe.expert_ffn)?;
                 Some(Layer::read_tables(
                     files,
                     pinned_zeros(&rt.device.ctx, budget.buffer(&spec, layer))?,
@@ -1090,7 +1446,7 @@ fn streamed_weights_match_the_resident_weights() -> Result<()> {
                     &s,
                     Arena::new(
                         &s,
-                        WorkShape::of(&spec),
+                        WorkShape::of(&spec, l.expert_sub),
                         1,
                         align(spec.heads * 4) + streamed_layer_bytes(&spec, layer, ALIGN),
                     )?,
@@ -1344,6 +1700,7 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
                     streamed,
                     pool.width,
                     pool.blocks,
+                    model.expert_sub,
                 ),
                 streamed,
             );
@@ -1362,14 +1719,20 @@ fn magi2_mini_model_matches_publisher_layers_and_e2e() -> Result<()> {
         drop(pair_pool);
 
         let stream = streamed_pair_bytes(&spec, &vec![true; spec.layers]);
-        let keep =
-            forward_reservation_bytes(&spec, page, [v_rows, a_rows, t_rows], stream, pool.width)?;
+        let keep = forward_reservation_bytes(
+            &spec,
+            page,
+            [v_rows, a_rows, t_rows],
+            stream,
+            pool.width,
+            model.expert_sub,
+        )?;
         pool.layers = Rc::new(
             (0..spec.layers)
                 .map(|i| model.load(i, Placement::Disk))
                 .collect::<Result<_>>()?,
         );
-        let (budget, _) = SupplyBudget::detect(&model.rt.device, &model.dir)?;
+        let (budget, _) = SupplyBudget::detect(&model.rt.device, &model.dir, spec.moe.expert_ffn)?;
         pool.buffers = (0..2)
             .map(|_| pinned_zeros(&model.rt.device.ctx, budget.largest(&spec)))
             .collect::<Result<_>>()?;
@@ -2118,7 +2481,12 @@ fn adapter_space(model: &Model, rows: usize) -> Result<Arena> {
         + align(rows * spec.streams * spec.hidden * 4)
         + align(rows * model.time_channels * 4)
         + align(rows * spec.text_in * 4);
-    Arena::new(&model.rt.device.stream, WorkShape::of(spec), rows, bytes)
+    Arena::new(
+        &model.rt.device.stream,
+        WorkShape::of(spec, model.expert_sub),
+        rows,
+        bytes,
+    )
 }
 
 thread_local! {
@@ -2181,7 +2549,7 @@ fn detect_reclaims_another_streams_encoder_pool() -> Result<()> {
     drop(encoder.stream.alloc_zeros::<u8>(1 << 30)?);
     let reserved = default_pool_held(&device.ctx)?.0;
     assert!(reserved >= initial + (1 << 30));
-    let (budget, (free, _)) = SupplyBudget::detect(&device, Path::new("."))?;
+    let (budget, (free, _)) = SupplyBudget::detect(&device, Path::new("."), 2048)?;
     let segment = budget.segment;
     eprintln!(
         "MAGI2_DETECT initial={initial} reserved={reserved} before={before} free={free} segment={segment}"

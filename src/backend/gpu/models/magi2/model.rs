@@ -371,17 +371,29 @@ impl Layer {
             "MAGI-2 MoE shape outside the kernels: mid={moe_mid}, {moe:?}"
         );
         if is_moe {
-            let bytes = expert_shared_bytes();
             let optin = crate::backend::gpu::optin_shared_bytes(&rt.device.ctx)?;
-            ensure!(
-                bytes <= optin,
-                "moe_head_expert_ffn_t32 needs {bytes} shared bytes, the device allows {optin}"
-            );
-            crate::backend::gpu::set_max_dynamic_shared_bytes(
-                &rt.kernels.experts,
-                u32::try_from(bytes)?,
-            )?;
+            if let Some((gu, dn)) = &rt.kernels.experts_sm80 {
+                let need = EXPERT_SM80_SHARED + EXPERT_SM80_STATIC_SHARED;
+                ensure!(
+                    need <= optin,
+                    "moe_head_expert_ffn_sm80 needs {need} shared bytes, the device allows {optin}"
+                );
+                let dyn_bytes = u32::try_from(EXPERT_SM80_SHARED)?;
+                crate::backend::gpu::set_max_dynamic_shared_bytes(gu, dyn_bytes)?;
+                crate::backend::gpu::set_max_dynamic_shared_bytes(dn, dyn_bytes)?;
+            } else {
+                let bytes = expert_shared_bytes();
+                ensure!(
+                    bytes <= optin,
+                    "moe_head_expert_ffn_t32 needs {bytes} shared bytes, the device allows {optin}"
+                );
+                crate::backend::gpu::set_max_dynamic_shared_bytes(
+                    &rt.kernels.experts,
+                    u32::try_from(bytes)?,
+                )?;
+            }
         }
+        let expert_sub = expert_sub_cap(&rt.device.info, moe.expert_ffn);
         Ok(Self {
             rt,
             home,
@@ -410,6 +422,7 @@ impl Layer {
             moe_mid,
             rotary: spec.rotary_dim(),
             moe: spec.moe.clone(),
+            expert_sub,
         })
     }
 }
@@ -456,6 +469,7 @@ impl Model {
             "MAGI-2 adapters: {} RoPE bands, {time_channels} time channels",
             bands.len()
         );
+        let expert_sub = expert_sub_cap(&rt.device.info, spec.moe.expert_ffn);
         Ok(Self {
             rt,
             dir: dir.to_owned(),
@@ -466,6 +480,7 @@ impl Model {
             embed,
             head,
             bands,
+            expert_sub,
         })
     }
 
@@ -676,7 +691,7 @@ impl Model {
         let (bytes, streamed) = pool.workspace;
         trim(device)?;
         trace_memory(device, "pre_adapter", None)?;
-        let mut arena = Arena::new(&s, WorkShape::of(spec), start, bytes)
+        let mut arena = Arena::new(&s, WorkShape::of(spec, self.expert_sub), start, bytes)
             .with_context(|| format!("MAGI-2 forward workspace {bytes} bytes"))?;
         let mut disks = layers
             .iter()
