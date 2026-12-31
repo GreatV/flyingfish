@@ -1717,22 +1717,6 @@ fn text_encoder_settings(runtime_dir: PathBuf) -> crate::backend::Settings {
     }
 }
 
-/// The text encoder loaded for prompts of up to `text_encoder_capacity(capacity)` tokens.
-#[cfg(feature = "cuda")]
-pub fn load_text_encoder(
-    text_encoder: &Path,
-    capacity: usize,
-    options: crate::RunOptions,
-) -> Result<crate::generate::model::Model> {
-    crate::generate::model::Model::load(
-        text_encoder,
-        options.device,
-        text_encoder_capacity(capacity),
-        None,
-        text_encoder_settings(options.runtime_dir),
-    )
-}
-
 /// Packed Qwen3.5 multimodal input for a MAGI-2 prompt and its reference media.
 pub struct EncodedPromptInput {
     pub input_ids: Vec<u32>,
@@ -1894,22 +1878,31 @@ pub fn encode_text_with_refs(
     use crate::media::vision_input::MultimodalInput;
     let e = text_multimodal_input(text_encoder, prompt, groups)?;
     let last = conditioning_layer(text_encoder)?;
-    let hidden = if e.grids.is_empty() {
-        load_text_encoder(text_encoder, e.input_ids.len(), options)?
-            .hidden_after_layer(&e.input_ids, last)?
-    } else {
-        let mm = MultimodalInput {
-            input_ids: &e.input_ids,
-            modality_ids: &e.modality_ids,
-            pixel_values: &e.pixel_values,
-            grids: &e.grids,
-            audio: &[],
-        };
-        let cap = text_encoder_capacity(e.input_ids.len());
-        let cfg = text_encoder_settings(options.runtime_dir);
-        TextModel::load_multimodal_per_image(text_encoder, options.device, cap, cfg, &mm)?
-            .hidden_after_layer_multimodal(&mm, last)?
-    };
+    let cap = text_encoder_capacity(e.input_ids.len());
+    let cfg = text_encoder_settings(options.runtime_dir);
+    let hidden = crate::backend::with_verbose(options.verbose, || {
+        if e.grids.is_empty() {
+            TextModel::load_layer_exit(text_encoder, options.device, cap, (last, 1), cfg, None)?
+                .hidden_after_layer(&e.input_ids, last)
+        } else {
+            let mm = MultimodalInput {
+                input_ids: &e.input_ids,
+                modality_ids: &e.modality_ids,
+                pixel_values: &e.pixel_values,
+                grids: &e.grids,
+                audio: &[],
+            };
+            TextModel::load_layer_exit(
+                text_encoder,
+                options.device,
+                cap,
+                (last, 1),
+                cfg,
+                Some(&mm),
+            )?
+            .hidden_after_layer_multimodal(&mm, last)
+        }
+    })?;
     let len = e.input_ids.len();
     ensure!(
         len > 0 && hidden.len().is_multiple_of(len),

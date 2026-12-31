@@ -283,14 +283,16 @@ impl Model {
     }
 
     #[cfg(feature = "cuda")]
-    pub fn load_multimodal_per_image(
+    pub fn load_layer_exit(
         dir: &Path,
         ordinal: usize,
         capacity: usize,
+        (last, visits): (usize, usize),
         settings: Settings,
-        input: &crate::media::vision_input::MultimodalInput<'_>,
+        input: Option<&crate::media::vision_input::MultimodalInput<'_>>,
     ) -> Result<Self> {
-        let backend = Backend::load_multimodal_per_image(dir, ordinal, capacity, settings, input)?;
+        let backend =
+            Backend::load_layer_exit(dir, ordinal, capacity, (last, visits), settings, input)?;
         let config = backend.config().clone();
         Ok(Self { backend, config })
     }

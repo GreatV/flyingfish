@@ -1236,6 +1236,18 @@ impl DenseStreaming {
         visits: Option<usize>,
         workers: usize,
     ) -> Result<Self> {
+        Self::new_with_upload_slot(dir, manifest, plan, d, order, visits, (workers, false))
+    }
+
+    pub(super) fn new_with_upload_slot(
+        dir: &Path,
+        manifest: &TensorManifest,
+        plan: crate::generate::prefill::DensePlacement,
+        d: &Device,
+        order: Option<&[Vec<String>]>,
+        visits: Option<usize>,
+        (workers, upload_slot): (usize, bool),
+    ) -> Result<Self> {
         Self::allocate(
             dir,
             Some(DenseInput {
@@ -1243,7 +1255,7 @@ impl DenseStreaming {
                 shared: None,
                 order,
                 workers,
-                upload_slot: false,
+                upload_slot,
                 in_place: false,
                 deferred: false,
             }),
@@ -1812,6 +1824,19 @@ impl DenseStreaming {
             t.data().len(),
             entry.bytes
         );
+        // One-visit disk layers defer finiteness/FP16-range checks to prefetch() on the O_DIRECT read.
+        let one_visit = self.supply.as_ref().is_some_and(|supply| {
+            supply
+                .shared
+                .state
+                .lock()
+                .expect("dense supply lock")
+                .visits
+                == Some(1)
+        });
+        if binding.host.is_none() && one_visit {
+            return Ok(());
+        }
         let mut cursor = offset;
         for mapped_chunk in t.data().chunks(UPLOAD_CHUNK_BYTES) {
             let len = mapped_chunk.len();

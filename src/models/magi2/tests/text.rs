@@ -155,14 +155,19 @@ fn magi2_text_encoder_matches_the_reference_layer() -> Result<()> {
     let runtime = std::env::temp_dir().join(format!("ff-magi2-text-{}", std::process::id()));
     std::fs::create_dir(&runtime)?;
     let result = (|| -> Result<bool> {
-        let mut model = load_text_encoder(
+        let cap = text_encoder_capacity(capacity);
+        let visits = prompts
+            .iter()
+            .map(|(_, ids, _)| 2 * ids.len().div_ceil(cap.min(1024)))
+            .sum::<usize>()
+            .max(1);
+        let mut model = crate::generate::model::Model::load_layer_exit(
             &encoder,
-            capacity,
-            crate::RunOptions {
-                device: 0,
-                runtime_dir: runtime.clone(),
-                verbose: false,
-            },
+            0,
+            cap,
+            (last + 1, visits),
+            text_encoder_settings(runtime.clone()),
+            None,
         )?;
         let mut pass = true;
         for (case, ids, start) in &prompts {
@@ -213,6 +218,220 @@ fn magi2_text_encoder_matches_the_reference_layer() -> Result<()> {
         pass,
         "MAGI-2 text encoder layer 61 exceeds the floor-derived limit"
     );
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_TEXT_ENCODER, FF_MAGI2_TEXT_REF_BITS"]
+fn magi2_text_one_shot_matches_frozen_bits_and_budget_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let encoder = env("FF_MAGI2_TEXT_ENCODER")?;
+    let ref_path = env("FF_MAGI2_TEXT_REF_BITS")?;
+    let prompt = std::env::var("FF_MAGI2_TEXT_PROMPT").unwrap_or_else(|_| {
+        "固定镜头，白桌上一颗红色木球从左向右滚动，撞上蓝色木块，木块倒下，听到一次清脆的碰撞声。背景安静。"
+            .to_string()
+    });
+    let last = conditioning_layer(&encoder)?;
+    let (ids, start) = text_tokens(&encoder, &prompt)?;
+
+    // Cold one-shot encode (fresh runtime_dir includes disk-rate calibration) + warm cached run.
+    let runtime = crate::test_support::TempDir::new("magi2-text-oneshot")?;
+    let t0 = std::time::Instant::now();
+    let (ids1, start1, suffix_cold) = encode_text_with_refs(
+        &encoder,
+        &prompt,
+        &[],
+        crate::RunOptions {
+            device: 0,
+            runtime_dir: runtime.path().to_path_buf(),
+            verbose: true,
+        },
+    )?;
+    let cold_s = t0.elapsed().as_secs_f64();
+    let t1 = std::time::Instant::now();
+    let (_, _, suffix_warm) = encode_text_with_refs(
+        &encoder,
+        &prompt,
+        &[],
+        crate::RunOptions {
+            device: 0,
+            runtime_dir: runtime.path().to_path_buf(),
+            verbose: false,
+        },
+    )?;
+    let warm_s = t1.elapsed().as_secs_f64();
+    ensure!(ids1 == ids && start1 == start, "token ids mismatch");
+    ensure!(
+        suffix_cold.len() == suffix_warm.len()
+            && suffix_cold
+                .iter()
+                .zip(&suffix_warm)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+        "cold and warm one-shot features differ"
+    );
+    let raw_bytes: Vec<u8> = suffix_cold
+        .iter()
+        .flat_map(|v| v.to_bits().to_le_bytes())
+        .collect();
+    let expected = std::fs::read(&ref_path)?;
+    ensure!(
+        expected.len() == raw_bytes.len(),
+        "ref length {} != candidate {}",
+        expected.len(),
+        raw_bytes.len()
+    );
+    let mut bit_diffs = 0usize;
+    let mut sum_sq_err = 0f64;
+    let mut sum_sq_ref = 0f64;
+    let mut max_abs = 0f64;
+    for (e, c) in expected
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(raw_bytes.as_chunks::<2>().0.iter())
+    {
+        if e != c {
+            bit_diffs += 1;
+        }
+        let ev = f64::from(half::bf16::from_bits(u16::from_le_bytes(*e)).to_f32());
+        let cv = f64::from(half::bf16::from_bits(u16::from_le_bytes(*c)).to_f32());
+        let d = (cv - ev).abs();
+        max_abs = max_abs.max(d);
+        sum_sq_err += d * d;
+        sum_sq_ref += ev * ev;
+    }
+    let rel_l2 = if sum_sq_ref > 0.0 {
+        (sum_sq_err / sum_sq_ref).sqrt()
+    } else {
+        sum_sq_err.sqrt()
+    };
+    println!(
+        "MAGI2_TEXT_ONESHOT rows={} cold_s={cold_s:.3} warm_s={warm_s:.3} bit_diffs={bit_diffs} rel_l2={rel_l2:.6e} max_abs={max_abs:.6e}",
+        ids.len() - start
+    );
+    ensure!(
+        bit_diffs == 0,
+        "one-shot features have {bit_diffs} BF16 diffs"
+    );
+    ensure!(cold_s <= 15.0, "cold one-shot encode {cold_s:.3}s > 15.0s");
+
+    // Negative control & guards: layer-60 diverges, >last / prefill / decode / capture error.
+    let cap = text_encoder_capacity(ids.len());
+    let mut guarded = crate::generate::model::Model::load_layer_exit(
+        &encoder,
+        0,
+        cap,
+        (last, 1),
+        text_encoder_settings(runtime.path().to_path_buf()),
+        None,
+    )?;
+    let ctrl = guarded.hidden_after_layer(&ids, last - 1)?;
+    let cols = ctrl.len() / ids.len();
+    let ctrl_diffs = ctrl[start * cols..]
+        .iter()
+        .zip(&suffix_cold)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    println!(
+        "MAGI2_TEXT_ONESHOT_CTRL layer={} diffs={ctrl_diffs}",
+        last - 1
+    );
+    ensure!(ctrl_diffs > 0, "layer-60 negative control matched layer-61");
+    ensure!(
+        guarded.hidden_after_layer(&ids, last + 1).is_err(),
+        "expected >last error"
+    );
+    ensure!(
+        guarded.prefill(&ids, None).is_err(),
+        "expected prefill error"
+    );
+    ensure!(
+        guarded.decode(false, None).is_err(),
+        "expected decode error"
+    );
+    ensure!(guarded.capture().is_err(), "expected capture error");
+
+    // Shifted-row negative control: reading embed_tokens shifted by one row must fail feature match.
+    let spec = crate::model_spec::ModelSpec::read(&encoder)?;
+    let mapped = crate::format::checkpoint::MappedCheckpoint::open(&encoder)?;
+    let manifest = mapped.manifest(&spec, crate::format::checkpoint::LoadPolicy::TextOnly)?;
+    let (name, entry) = manifest
+        .entries
+        .iter()
+        .find(|(n, e)| e.layer.is_none() && n.ends_with("embed_tokens.weight"))
+        .context("embed_tokens missing")?;
+    let base = entry.data_start + entry.data_offsets[0];
+    let src = (
+        encoder.join(&entry.shard),
+        name.clone(),
+        base,
+        [entry.shape[0], entry.shape[1]],
+    );
+    let ok_rows =
+        crate::backend::gpu::weights::WeightCatalog::gather_embed_rows(&src, &ids, false)?;
+    let bad_src = (
+        src.0.clone(),
+        src.1.clone(),
+        base + (cols * 2) as u64,
+        src.3,
+    );
+    let bad_rows =
+        crate::backend::gpu::weights::WeightCatalog::gather_embed_rows(&bad_src, &ids, false)?;
+    let shift_diffs = ok_rows
+        .iter()
+        .zip(&bad_rows)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count();
+    println!("MAGI2_TEXT_EMBED_SHIFT_CTRL diffs={shift_diffs}");
+    ensure!(shift_diffs > 0, "shifted embed row matched reference");
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn gather_embed_rows_dedups_converts_fp16_and_rejects_nan_and_shift() -> Result<()> {
+    let dir = crate::test_support::TempDir::new("magi2-embed-gather")?;
+    let path = dir.path().join("embed.bin");
+    let (vocab, hidden) = (8usize, 64usize);
+    let mut table = Vec::with_capacity(vocab * hidden * 2);
+    for r in 0..vocab {
+        for c in 0..hidden {
+            let bits = if r == 7 && c == 3 {
+                0x7fc0u16
+            } else {
+                half::bf16::from_f32((r * 100 + c) as f32 * 0.01).to_bits()
+            };
+            table.extend_from_slice(&bits.to_le_bytes());
+        }
+    }
+    std::fs::write(&path, &table)?;
+    let src = (
+        path,
+        "embed_tokens.weight".to_string(),
+        0u64,
+        [vocab, hidden],
+    );
+    let ids = [3u32, 1, 3, 5, 1];
+    let got = crate::backend::gpu::weights::WeightCatalog::gather_embed_rows(&src, &ids, false)?;
+    for (pos, &id) in ids.iter().enumerate() {
+        let base = id as usize * hidden * 2;
+        for c in 0..hidden {
+            let exp = u16::from_le_bytes([table[base + 2 * c], table[base + 2 * c + 1]]);
+            assert_eq!(got[pos * hidden + c].to_bits(), exp);
+        }
+    }
+    let fp16_rows =
+        crate::backend::gpu::weights::WeightCatalog::gather_embed_rows(&src, &ids, true)?;
+    assert_eq!(fp16_rows.len(), ids.len() * hidden);
+    let shifted = (src.0.clone(), src.1.clone(), (hidden * 2) as u64, src.3);
+    assert_ne!(
+        crate::backend::gpu::weights::WeightCatalog::gather_embed_rows(&shifted, &ids, false)?,
+        got
+    );
+    let nan_err = crate::backend::gpu::weights::WeightCatalog::gather_embed_rows(&src, &[7], false)
+        .expect_err("expected NaN row rejection");
+    assert!(format!("{nan_err:#}").contains("embed_tokens.weight"));
     Ok(())
 }
 
@@ -308,12 +527,16 @@ fn magi2_r2v_multimodal_text_encoder_matches_reference_layer() -> Result<()> {
         grids: &encoded.grids,
         audio: &[],
     };
-    let mut model = crate::generate::model::Model::load_multimodal_per_image(
+    let cap = text_encoder_capacity(cap);
+    let visits = 2 * encoded.input_ids.len().div_ceil(cap.min(1024))
+        + ctrl_encoded.input_ids.len().div_ceil(cap.min(1024));
+    let mut model = crate::generate::model::Model::load_layer_exit(
         &encoder,
         0,
-        text_encoder_capacity(cap),
+        cap,
+        (last + 1, visits),
         text_encoder_settings(runtime.path().to_path_buf()),
-        &mm,
+        Some(&mm),
     )?;
     let missing = crate::media::vision_input::MultimodalInput {
         input_ids: &mm.input_ids[..1],
@@ -452,12 +675,16 @@ fn magi2_r2v2a_image_video_audio_text_encoder_matches_layer61() -> Result<()> {
         grids: &enc_main.grids,
         audio: &[],
     };
-    let mut model = crate::generate::model::Model::load_multimodal_per_image(
+    let cap = text_encoder_capacity(cap);
+    let visits = 2 * enc_main.input_ids.len().div_ceil(cap.min(1024))
+        + enc_swap.input_ids.len().div_ceil(cap.min(1024));
+    let mut model = crate::generate::model::Model::load_layer_exit(
         &encoder,
         0,
-        text_encoder_capacity(cap),
+        cap,
+        (last + 1, visits),
         text_encoder_settings(runtime.path().to_path_buf()),
-        &mm_main,
+        Some(&mm_main),
     )?;
     let raw = model.hidden_after_layer_multimodal(&mm_main, last)?;
     let cols = raw.len() / enc_main.input_ids.len();

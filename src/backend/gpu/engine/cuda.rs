@@ -64,7 +64,7 @@ impl Engine {
         if let Some(ffn) = &self.deepseek_ffn {
             return self.moe_slots.is_some() && ffn.graphs.len() == self.config.num_hidden_layers;
         }
-        true
+        self.qwen.is_none() || self.weights.norm.is_some()
     }
 
     pub(super) fn capture_model_graph(&mut self) -> Option<Result<()>> {

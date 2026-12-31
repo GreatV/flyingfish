@@ -15,6 +15,14 @@ use crate::plan::op_contract::ExecutionPhase;
 
 use super::*;
 
+pub(super) fn should_launch_embed(preloaded_embed: bool, has_table: bool) -> Result<bool> {
+    if preloaded_embed {
+        return Ok(false);
+    }
+    ensure!(has_table, "embedding table is empty");
+    Ok(true)
+}
+
 impl Engine {
     pub(in crate::backend::gpu::engine) fn qwen_operator(
         &mut self,
@@ -95,36 +103,42 @@ impl Engine {
         } else {
             &w.ids
         };
-        unsafe {
-            if gemma {
-                let scale = bf16::from_f32((h as f32).sqrt()).to_f32();
-                let null = 0u64;
-                s.launch_builder(
-                    &q.gemma
-                        .as_ref()
-                        .context("Gemma 4 operations missing")?
-                        .scaled_embed,
-                )
-                .arg(self.weights.embedding())
-                .arg(ids)
-                .arg(&null)
-                .arg(&mut w.x)
-                .arg(&null)
-                .arg(&(rows as i32))
-                .arg(&(h as i32))
-                .arg(&scale)
-                .arg(self.weights.embedding())
-                .arg(&0i32)
-                .arg(&0i32)
-                .launch(flat(rows * h))?;
-            } else {
-                s.launch_builder(&self.ops.embed)
+        #[cfg(feature = "cuda")]
+        let preloaded_embed = q.embed_source.is_some() && step.input == crate::backend::Input::Ids;
+        #[cfg(not(feature = "cuda"))]
+        let preloaded_embed = false;
+        if should_launch_embed(preloaded_embed, !self.weights.embedding().is_empty())? {
+            unsafe {
+                if gemma {
+                    let scale = bf16::from_f32((h as f32).sqrt()).to_f32();
+                    let null = 0u64;
+                    s.launch_builder(
+                        &q.gemma
+                            .as_ref()
+                            .context("Gemma 4 operations missing")?
+                            .scaled_embed,
+                    )
                     .arg(self.weights.embedding())
                     .arg(ids)
+                    .arg(&null)
                     .arg(&mut w.x)
+                    .arg(&null)
                     .arg(&(rows as i32))
                     .arg(&(h as i32))
+                    .arg(&scale)
+                    .arg(self.weights.embedding())
+                    .arg(&0i32)
+                    .arg(&0i32)
                     .launch(flat(rows * h))?;
+                } else {
+                    s.launch_builder(&self.ops.embed)
+                        .arg(self.weights.embedding())
+                        .arg(ids)
+                        .arg(&mut w.x)
+                        .arg(&(rows as i32))
+                        .arg(&(h as i32))
+                        .launch(flat(rows * h))?;
+                }
             }
         }
         // Haru's two audio streams meet the token embeddings before another operator

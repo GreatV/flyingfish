@@ -2821,3 +2821,14 @@ fn flint_qknorm_rope_fp16_fault_controls_gpu() -> Result<()> {
     s.synchronize()?;
     Ok(())
 }
+
+#[test]
+fn embed_dispatch_skips_only_preloaded_and_rejects_empty_table() -> Result<()> {
+    assert!(!super::operator::should_launch_embed(true, false)?);
+    assert!(!super::operator::should_launch_embed(true, true)?);
+    assert!(super::operator::should_launch_embed(false, true)?);
+    let err = super::operator::should_launch_embed(false, false)
+        .expect_err("empty embedding table without embed_source must fail");
+    assert!(format!("{err:#}").contains("embedding table is empty"));
+    Ok(())
+}

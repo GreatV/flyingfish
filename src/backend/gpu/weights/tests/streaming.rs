@@ -1513,3 +1513,195 @@ fn dense_streaming_linear_two_addresses_gpu() -> Result<()> {
     let _ = std::fs::remove_dir_all(&root);
     result
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted"]
+fn dense_one_visit_disk_nan_rejected_at_prefetch_gpu() -> Result<()> {
+    use std::io::Write;
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let device = Device::new(0)?;
+    let run_case = |plant_nan: bool| -> Result<()> {
+        let root_dir = TempDir::new("ff-dense-one-visit-nan")?;
+        let root = root_dir.path();
+        let shape = vec![64usize, 64usize];
+        let bytes = shape.iter().product::<usize>() * 2;
+        let mut header = serde_json::Map::new();
+        let mut entries = BTreeMap::new();
+        let mut offset = 0usize;
+        for layer in 0..3u32 {
+            let name = format!("model.layers.{layer}.q_proj.weight");
+            header.insert(
+                name.clone(),
+                serde_json::json!({"dtype":"BF16", "shape":shape, "data_offsets":[offset, offset + bytes]}),
+            );
+            let mut e = test_entry(
+                "model.safetensors",
+                Dtype::BF16,
+                shape.clone(),
+                bytes,
+                Some(layer),
+                "q_proj.weight",
+            );
+            e.data_offsets = [offset as u64, (offset + bytes) as u64];
+            entries.insert(name, e);
+            offset += bytes;
+        }
+        let mut header = serde_json::to_vec(&header)?;
+        while !header.len().is_multiple_of(8) {
+            header.push(b' ');
+        }
+        for entry in entries.values_mut() {
+            entry.data_start = 8 + header.len() as u64;
+        }
+        let mut file = std::fs::File::create(root.join("model.safetensors"))?;
+        file.write_all(&(header.len() as u64).to_le_bytes())?;
+        file.write_all(&header)?;
+        for layer in 0..3u32 {
+            let raw: Vec<u8> = (0..bytes / 2)
+                .flat_map(|i| {
+                    let bits = if plant_nan && layer == 2 && i == 17 {
+                        0x7fc0u16
+                    } else {
+                        0x3f80u16
+                    };
+                    bits.to_le_bytes()
+                })
+                .collect();
+            file.write_all(&raw)?;
+        }
+        file.sync_all()?;
+        drop(file);
+        let weight_map: BTreeMap<String, String> = entries
+            .keys()
+            .map(|name| (name.clone(), "model.safetensors".to_owned()))
+            .collect();
+        std::fs::write(
+            root.join("model.safetensors.index.json"),
+            serde_json::to_vec(&serde_json::json!({"weight_map": weight_map}))?,
+        )?;
+        let manifest = TensorManifest {
+            entries,
+            resident_bytes: 0,
+        };
+        let mapped = MappedCheckpoint::open(root)?;
+        let plan = crate::generate::prefill::DensePlacement {
+            slots: vec![Some(0), Some(1), Some(0)],
+            host: vec![false; 3],
+            resident_bytes: 0,
+            host_bytes: 0,
+            slot_bytes: bytes,
+            disk_bytes: 3 * bytes,
+        };
+        let mut dense = DenseStreaming::new(root, &manifest, plan, &device, None, Some(1), 2)?;
+        checkpoint_mapped(&mapped, &device, Some(&manifest), false, |loader| {
+            for (name, entry) in &manifest.entries {
+                let layer = entry.layer.context("test layer missing")? as usize;
+                dense.defer(loader, name, entry, layer, 0)?;
+            }
+            Ok(())
+        })?;
+        dense.prime()?;
+        dense.begin(0, &device.stream)?;
+        dense.end(0, &device.stream)?;
+        dense.begin(1, &device.stream)?;
+        if !plant_nan {
+            dense.end(1, &device.stream)?;
+            dense.begin(2, &device.stream)?;
+            dense.end(2, &device.stream)?;
+            return Ok(());
+        }
+        let err = dense
+            .end(1, &device.stream)
+            .expect_err("expected planted BF16 NaN in layer 2 to fail at prefetch");
+        let msg = format!("{err:#}");
+        println!("DENSE_ONE_VISIT_NAN_CONTROL clean=ok msg={msg}");
+        ensure!(
+            msg.contains("model.layers.2.q_proj.weight") && msg.contains("nonfinite"),
+            "unexpected error message: {msg}"
+        );
+        Ok(())
+    };
+    run_case(false)?;
+    run_case(true)
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_TEXT_ENCODER, FF_MAGI2_TEXT_REF_BITS"]
+fn magi2_text_one_shot_forced_workers_1_and_2_cold_gpu() -> Result<()> {
+    use crate::backend::gpu::weights::disk_read::{
+        dense_supply_workers, forget_reader_calibration, plant_reader_calibration,
+    };
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let encoder = std::path::PathBuf::from(
+        std::env::var("FF_MAGI2_TEXT_ENCODER").context("FF_MAGI2_TEXT_ENCODER not set")?,
+    );
+    let ref_path = std::path::PathBuf::from(
+        std::env::var("FF_MAGI2_TEXT_REF_BITS").context("FF_MAGI2_TEXT_REF_BITS not set")?,
+    );
+    let prompt = std::env::var("FF_MAGI2_TEXT_PROMPT").unwrap_or_else(|_| {
+        "固定镜头，白桌上一颗红色木球从左向右滚动，撞上蓝色木块，木块倒下，听到一次清脆的碰撞声。背景安静。"
+            .to_string()
+    });
+    let expected = std::fs::read(&ref_path)?;
+    let spec = crate::model_spec::ModelSpec::read(&encoder)?;
+    let manifest = crate::format::checkpoint::MappedCheckpoint::open(&encoder)?
+        .manifest(&spec, crate::format::checkpoint::LoadPolicy::TextOnly)?;
+    for (forced, rates) in [
+        (1usize, [4.0e9, 1.0e9, 1.0e9, 1.0e9]),
+        (2usize, [1.0e9, 4.0e9, 1.0e9, 1.0e9]),
+    ] {
+        let rt = crate::test_support::TempDir::new(&format!("magi2-text-w{forced}"))?;
+        forget_reader_calibration(&encoder)?;
+        let t0 = std::time::Instant::now();
+        // Run the real uncached probe inside the cold timer, then pin only the selected worker count.
+        let _ = dense_supply_workers(&encoder, &manifest, Some(rt.path()))?;
+        forget_reader_calibration(&encoder)?;
+        let planted = plant_reader_calibration(rt.path(), &encoder, rates)?;
+        ensure!(
+            planted == forced,
+            "planted workers {planted} != forced {forced}"
+        );
+        let (_, _, suffix) = crate::models::magi2::encode_text_with_refs(
+            &encoder,
+            &prompt,
+            &[],
+            crate::RunOptions {
+                device: 0,
+                runtime_dir: rt.path().to_path_buf(),
+                verbose: true,
+            },
+        )?;
+        let cold_s = t0.elapsed().as_secs_f64();
+        let raw_bytes: Vec<u8> = suffix
+            .iter()
+            .flat_map(|v| v.to_bits().to_le_bytes())
+            .collect();
+        ensure!(
+            expected.len() == raw_bytes.len(),
+            "ref length {} != candidate {}",
+            expected.len(),
+            raw_bytes.len()
+        );
+        let bit_diffs = expected
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(raw_bytes.as_chunks::<2>().0.iter())
+            .filter(|(e, c)| e != c)
+            .count();
+        println!(
+            "MAGI2_TEXT_FORCED_WORKERS workers={forced} cold_s={cold_s:.3} bit_diffs={bit_diffs}"
+        );
+        ensure!(
+            bit_diffs == 0,
+            "forced workers={forced} had {bit_diffs} BF16 diffs"
+        );
+        ensure!(
+            cold_s <= 15.0,
+            "forced workers={forced} cold encode {cold_s:.3}s > 15.0s"
+        );
+    }
+    Ok(())
+}
