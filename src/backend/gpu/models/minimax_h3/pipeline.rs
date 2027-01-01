@@ -351,7 +351,7 @@ fn run_mode(
             (&spec, &layout),
             (
                 request.evaluations,
-                None,
+                1,
                 request.shifts,
                 low_precision_attention,
             ),

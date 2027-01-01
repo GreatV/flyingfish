@@ -1047,16 +1047,14 @@ impl VideoSession {
         let mut later = None;
         let can_pad_vae =
             super::super::vae::TilePad::eligibility(&sample_blas, &vae, decode_geometry.tile)?;
+        let pre_setup = budget.charge_setup_growth(pending_host, || {
+            crate::backend::setup::host_memory(Path::new("/"))
+        })?;
         let mut transform = prepare_transformer(
             (&device, &mut sample_blas, &mut budget),
             (&transformer, lora, gguf),
             (&spec, &layout),
-            (
-                evaluations,
-                Some(request_count),
-                shifts,
-                low_precision_attention,
-            ),
+            (evaluations, request_count, shifts, low_precision_attention),
             &mut |budget, args, bind_ffn| {
                 let (dit_layers, dit_source): (Vec<_>, Vec<_>) = args
                     .charged_device
@@ -1142,9 +1140,10 @@ impl VideoSession {
                 let work_budget = remaining - remaining % page;
                 let stage_and_work =
                     budget.device_available_after("video_stages", fixed + transient)?;
-                let (host, setup_host_bytes) = budget.video_host_budget(pending_host, || {
+                let (host, post_setup) = budget.video_host_budget(pending_host, || {
                     crate::backend::setup::host_memory(Path::new("/"))
                 })?;
+                let setup_host_bytes = pre_setup + post_setup;
                 let (batch, device_budget, priced, inputs, prices, alternatives) = visit
                     .price_groups(
                         (&vae, &decode_geometry, cap),
