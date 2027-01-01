@@ -26,6 +26,13 @@ thread_local! {
 #[cfg(all(target_os = "linux", any(feature = "cuda", test)))]
 const HUGE_PAGE_BYTES: usize = 2 << 20;
 
+/// `madvise(MADV_HUGEPAGE)` on an aligned anonymous mapping returns `EINVAL` only on a kernel built
+/// without `CONFIG_TRANSPARENT_HUGEPAGE`.
+#[cfg(all(target_os = "linux", any(feature = "cuda", test)))]
+fn kernel_lacks_huge_pages(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(libc::EINVAL)
+}
+
 enum AlignedBacking {
     Heap(Layout),
     #[cfg(all(target_os = "linux", any(feature = "cuda", test)))]
@@ -75,6 +82,26 @@ impl AlignedBytes {
     /// Fresh anonymous 2 MiB-aligned mapping advised with `MADV_HUGEPAGE` before first touch.
     #[cfg(all(target_os = "linux", any(feature = "cuda", test)))]
     pub(crate) fn new_huge(bytes: usize, alignment: usize) -> Result<Self> {
+        Self::map_huge(bytes, alignment, HUGE_PAGE_BYTES)
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn new_touched(bytes: usize, alignment: usize) -> Result<Self> {
+        #[cfg(not(target_os = "linux"))]
+        return Self::new(bytes, alignment);
+        #[cfg(target_os = "linux")]
+        {
+            let mut buf = Self::map_huge(bytes, alignment, alignment)?;
+            for page in buf.as_mut().chunks_mut(RING_ALIGN) {
+                // SAFETY: the first byte of every nonempty chunk is writable.
+                unsafe { page.as_mut_ptr().write_volatile(0) };
+            }
+            Ok(buf)
+        }
+    }
+
+    #[cfg(all(target_os = "linux", any(feature = "cuda", test)))]
+    fn map_huge(bytes: usize, alignment: usize, unit: usize) -> Result<Self> {
         ensure!(bytes > 0, "zero aligned buffer bytes");
         ensure!(
             alignment.is_power_of_two() && alignment >= 4096,
@@ -82,8 +109,7 @@ impl AlignedBytes {
         );
         let align = alignment.max(HUGE_PAGE_BYTES);
         let mapped_len = bytes
-            .div_ceil(HUGE_PAGE_BYTES)
-            .checked_mul(HUGE_PAGE_BYTES)
+            .checked_next_multiple_of(unit)
             .context("hugepage buffer size overflow")?;
         let total = mapped_len
             .checked_add(align)
@@ -128,10 +154,18 @@ impl AlignedBytes {
         } != 0
         {
             let err = std::io::Error::last_os_error();
-            unsafe {
-                libc::munmap(aligned_addr as *mut libc::c_void, mapped_len);
+            if !kernel_lacks_huge_pages(&err) {
+                unsafe {
+                    libc::munmap(aligned_addr as *mut libc::c_void, mapped_len);
+                }
+                bail!("madvise(MADV_HUGEPAGE) on {mapped_len} B buffer: {err}");
             }
-            bail!("madvise(MADV_HUGEPAGE) on {mapped_len} B buffer: {err}");
+            static REPORT: std::sync::Once = std::sync::Once::new();
+            REPORT.call_once(|| {
+                eprintln!(
+                    "this kernel rejects MADV_HUGEPAGE (EINVAL): read buffers use ordinary pages"
+                );
+            });
         }
         #[cfg(test)]
         tests::ALIGNED_ALLOCATIONS.with(|count| count.set(count.get() + 1));
@@ -333,13 +367,17 @@ impl Drop for SlotLease<'_> {
 
 impl AlignedSlot {
     fn new(bytes: usize, alignment: usize) -> Result<Self> {
-        Ok(Self {
-            bytes: AlignedBytes::new(bytes, alignment)?,
+        Ok(Self::from_bytes(AlignedBytes::new(bytes, alignment)?))
+    }
+
+    fn from_bytes(bytes: AlignedBytes) -> Self {
+        Self {
+            bytes,
             state: Cell::new(RingState::Free),
             residues: UnsafeCell::new(Vec::new()),
             packed_view: UnsafeCell::new(Vec::new()),
             staging: Cell::new(None),
-        })
+        }
     }
 }
 
@@ -1450,7 +1488,9 @@ impl DiskReader {
         if scan.is_some() {
             let jobs = (0..ring_slots)
                 .map(|i| {
-                    reader.enqueue_layer(i as usize, move || AlignedSlot::new(bytes, ring_align))
+                    reader.enqueue_layer(i as usize, move || {
+                        AlignedBytes::new_touched(bytes, ring_align).map(AlignedSlot::from_bytes)
+                    })
                 })
                 .collect::<Result<Vec<_>>>()?;
             for job in jobs {
