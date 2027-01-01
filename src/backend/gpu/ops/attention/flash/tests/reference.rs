@@ -3156,6 +3156,8 @@ fn attention_rocm_hsaco_is_wmma_and_spill_free() -> Result<()> {
             ))
         };
         let (body, vgprs, priv_bytes, spills, lds, scratch) = inspect(name)?;
+        // On gfx1151, probe_rocm_single_pv_tile requires at least two resident workgroups.
+        let vgpr_limit = if arch == "gfx1151" { 256 } else { 216 };
         let wmma = body.matches("v_wmma_f32_16x16x16_bf16").count();
         let ds_ld128 = body.matches("ds_load_b128").count();
         let ds_st128 = body.matches("ds_store_b128").count();
@@ -3174,7 +3176,7 @@ fn attention_rocm_hsaco_is_wmma_and_spill_free() -> Result<()> {
                 && ds_u16 == 0
                 && ds_bperm <= 64
                 && lds <= 32_768
-                && vgprs <= 216
+                && (1..=vgpr_limit).contains(&vgprs)
                 && spills == 0
                 && priv_bytes == 0
                 && scratch == 0,

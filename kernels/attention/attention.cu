@@ -1396,10 +1396,17 @@ __device__ __forceinline__ int swz_v_k8_16(int d, int k8) {
   return k8 ^ ((d >> 2) & 1);
 }
 
+template <bool WHOLE>
+__device__ __forceinline__ uint32_t word_xor(uint32_t x, int delta) {
+  if constexpr (WHOLE) return __shfl_xor(x, delta, 32);
+  return __shfl_xor_sync(FF_WARP_MASK, x, delta);
+}
+
+template <bool WHOLE>
 __device__ __forceinline__ void pack_v_ev_od(uint4 v, int rb0, uint32_t out[4]) {
   const uint32_t a[4] = {v.x, v.y, v.z, v.w};
-  const uint32_t ap0 = __shfl_xor_sync(FF_WARP_MASK, rb0 ? a[0] : a[2], 8);
-  const uint32_t ap1 = __shfl_xor_sync(FF_WARP_MASK, rb0 ? a[1] : a[3], 8);
+  const uint32_t ap0 = word_xor<WHOLE>(rb0 ? a[0] : a[2], 8);
+  const uint32_t ap1 = word_xor<WHOLE>(rb0 ? a[1] : a[3], 8);
   const uint32_t ak0 = rb0 ? a[2] : a[0];
   const uint32_t ak1 = rb0 ? a[3] : a[1];
   const uint32_t ev0 = rb0 ? ap0 : ak0, od0 = rb0 ? ak0 : ap0;
@@ -1410,19 +1417,19 @@ __device__ __forceinline__ void pack_v_ev_od(uint4 v, int rb0, uint32_t out[4]) 
   out[3] = (ev1 >> 16) | (od1 & 0xffff0000u);
 }
 
-template <int BK_STRIDE = 32>
+template <int BK_STRIDE = 32, bool WHOLE = false>
 __device__ __forceinline__ void transpose_store_v8x32(
     unsigned short* kv, const uint4& v0, const uint4& v1, int k_off, int d_off, int lane) {
   const int c8 = lane & 7;
   const int rb0 = (lane >> 3) & 1;
   const int rb1 = (lane >> 4) & 1;
   uint32_t va[4], vb[4];
-  pack_v_ev_od(v0, rb0, va);
-  pack_v_ev_od(v1, rb0, vb);
-  const uint32_t ra0 = __shfl_xor_sync(FF_WARP_MASK, rb1 ? va[0] : va[2], 16);
-  const uint32_t rb0s = __shfl_xor_sync(FF_WARP_MASK, rb1 ? va[1] : va[3], 16);
-  const uint32_t ra1 = __shfl_xor_sync(FF_WARP_MASK, rb1 ? vb[0] : vb[2], 16);
-  const uint32_t rb1s = __shfl_xor_sync(FF_WARP_MASK, rb1 ? vb[1] : vb[3], 16);
+  pack_v_ev_od<WHOLE>(v0, rb0, va);
+  pack_v_ev_od<WHOLE>(v1, rb0, vb);
+  const uint32_t ra0 = word_xor<WHOLE>(rb1 ? va[0] : va[2], 16);
+  const uint32_t rb0s = word_xor<WHOLE>(rb1 ? va[1] : va[3], 16);
+  const uint32_t ra1 = word_xor<WHOLE>(rb1 ? vb[0] : vb[2], 16);
+  const uint32_t rb1s = word_xor<WHOLE>(rb1 ? vb[1] : vb[3], 16);
   const uint32_t ka0 = rb1 ? va[2] : va[0];
   const uint32_t ka1 = rb1 ? va[3] : va[1];
   const uint32_t kb0 = rb1 ? vb[2] : vb[0];
@@ -1438,11 +1445,12 @@ __device__ __forceinline__ void transpose_store_v8x32(
   *reinterpret_cast<uint4*>(kv + d_odd * BK_STRIDE + so * 8) = u_odd;
 }
 
+template <bool WHOLE = false>
 __device__ __forceinline__ B pack_p_t_from_u32(const uint32_t my4[4], int half) {
   uint32_t w[8];
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
-    const uint32_t partner = __shfl_xor_sync(FF_WARP_MASK, my4[j], 16);
+    const uint32_t partner = word_xor<WHOLE>(my4[j], 16);
     const uint32_t ev = half ? partner : my4[j];
     const uint32_t od = half ? my4[j] : partner;
     w[2 * j] = (ev & 0xffffu) | ((od & 0xffffu) << 16);
@@ -1523,6 +1531,11 @@ __device__ void run_bidir_wmma(Problem p, uint32_t keys, float scale) {
     if (start < 0) __trap();
     p.start = min(static_cast<uint32_t>(start), p.start);
   }
+#if defined(__gfx1151__)
+  constexpr bool REG_Q = D == 128;
+#else
+  constexpr bool REG_Q = false;
+#endif
   constexpr int SPLITS = D / 64;
   constexpr int BQ = 128 / SPLITS;
   constexpr int BK = 32;
@@ -1544,7 +1557,7 @@ __device__ void run_bidir_wmma(Problem p, uint32_t keys, float scale) {
   __shared__ __align__(16) unsigned short qs[BQ * D];
   __shared__ __align__(16) unsigned short kv_all[2 * BK * D];
   unsigned short* kv = kv_all + k_half * (BK * D);
-  unsigned short* vt = D == 64 ? kv_all + BK * D : kv;
+  unsigned short* vt = D == 64 ? kv_all + BK * D : (REG_Q ? qs + k_half * BK * D : kv);
   const auto* q_u16 = reinterpret_cast<const unsigned short*>(p.q);
   const auto* k_u16 = reinterpret_cast<const unsigned short*>(p.k);
   const auto* v_u16 = reinterpret_cast<const unsigned short*>(p.v);
@@ -1581,6 +1594,19 @@ __device__ void run_bidir_wmma(Problem p, uint32_t keys, float scale) {
   __syncthreads();
 
   const int qr = q_slab * 16 + col4;
+  B q_reg[8];
+  if constexpr (REG_Q) {
+#pragma unroll
+    for (int part = 0; part < 8; ++part) {
+      B a;
+      const uint4 alo = *reinterpret_cast<const uint4*>(qs + qr * D + swz8(qr, 2 * part) * 8);
+      const uint4 ahi = *reinterpret_cast<const uint4*>(qs + qr * D + swz8(qr, 2 * part + 1) * 8);
+      __builtin_memcpy(&a, &alo, 16);
+      __builtin_memcpy(reinterpret_cast<char*>(&a) + 16, &ahi, 16);
+      q_reg[part] = a;
+    }
+    __syncthreads();
+  }
   const uint32_t q_row = query_base + qr;
   const bool row_ok = q_row < p.rows;
   const int vc8 = lane & 7;
@@ -1609,25 +1635,46 @@ __device__ void run_bidir_wmma(Problem p, uint32_t keys, float scale) {
     uint32_t pt_hi[2][4] = {}, pt_lo[2][4] = {};
     if (base < keys) {
       A scores_t[2] = {};
-#pragma nounroll
-      for (int pg = 0; pg < D / 32; ++pg) {
+      if constexpr (REG_Q) {
+        int k_vec = col4 * VECS + swz8(col4, 0);
 #pragma unroll
-        for (int sub = 0; sub < 2; ++sub) {
-          const int part = 2 * pg + sub;
-          B a;
-          const uint4 alo = *reinterpret_cast<const uint4*>(qs + qr * D + swz8(qr, 2 * part) * 8);
-          const uint4 ahi = *reinterpret_cast<const uint4*>(qs + qr * D + swz8(qr, 2 * part + 1) * 8);
-          __builtin_memcpy(&a, &alo, 16);
-          __builtin_memcpy(reinterpret_cast<char*>(&a) + 16, &ahi, 16);
+        for (int part = 0; part < 8; ++part) {
+          if (part != 0)
+            asm volatile("" : "+v"(k_vec) : "v"(scores_t[0][0]), "v"(scores_t[1][0]));
+          const B a = q_reg[part];
 #pragma unroll
           for (int tile = 0; tile < 2; ++tile) {
-            const int kr = tile * 16 + col4;
+            const auto* row = reinterpret_cast<const uint4*>(kv) + tile * 16 * VECS;
             B b;
-            const uint4 blo = *reinterpret_cast<const uint4*>(kv + kr * D + swz8(kr, 2 * part) * 8);
-            const uint4 bhi = *reinterpret_cast<const uint4*>(kv + kr * D + swz8(kr, 2 * part + 1) * 8);
+            const uint4 blo = row[k_vec ^ (2 * part)];
+            const uint4 bhi = row[k_vec ^ (2 * part + 1)];
             __builtin_memcpy(&b, &blo, 16);
             __builtin_memcpy(reinterpret_cast<char*>(&b) + 16, &bhi, 16);
             scores_t[tile] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b, a, scores_t[tile]);
+          }
+          __builtin_amdgcn_sched_barrier(0);
+        }
+      } else {
+#pragma nounroll
+        for (int pg = 0; pg < D / 32; ++pg) {
+#pragma unroll
+          for (int sub = 0; sub < 2; ++sub) {
+            const int part = 2 * pg + sub;
+            B a;
+            const uint4 alo = *reinterpret_cast<const uint4*>(qs + qr * D + swz8(qr, 2 * part) * 8);
+            const uint4 ahi = *reinterpret_cast<const uint4*>(qs + qr * D + swz8(qr, 2 * part + 1) * 8);
+            __builtin_memcpy(&a, &alo, 16);
+            __builtin_memcpy(reinterpret_cast<char*>(&a) + 16, &ahi, 16);
+#pragma unroll
+            for (int tile = 0; tile < 2; ++tile) {
+              const int kr = tile * 16 + col4;
+              B b;
+              const uint4 blo = *reinterpret_cast<const uint4*>(kv + kr * D + swz8(kr, 2 * part) * 8);
+              const uint4 bhi = *reinterpret_cast<const uint4*>(kv + kr * D + swz8(kr, 2 * part + 1) * 8);
+              __builtin_memcpy(&b, &blo, 16);
+              __builtin_memcpy(reinterpret_cast<char*>(&b) + 16, &bhi, 16);
+              scores_t[tile] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(b, a, scores_t[tile]);
+            }
           }
         }
       }
@@ -1697,9 +1744,9 @@ __device__ void run_bidir_wmma(Problem p, uint32_t keys, float scale) {
       peak = next;
     }
 
-    if constexpr (D == 128) __syncthreads();
-    if (D == 128 || q_slab < 4) transpose_store_v8x32(vt, v0_lo, v1_lo, vk_off, 0, lane);
-    if constexpr (D == 128) transpose_store_v8x32(vt, v0_hi, v1_hi, vk_off, 64, lane);
+    if constexpr (D == 128 && !REG_Q) __syncthreads();
+    if (D == 128 || q_slab < 4) transpose_store_v8x32<32, REG_Q>(vt, v0_lo, v1_lo, vk_off, 0, lane);
+    if constexpr (D == 128) transpose_store_v8x32<32, REG_Q>(vt, v0_hi, v1_hi, vk_off, 64, lane);
     __syncthreads();
 
     const bool has_next = outer + SPLITS * BK < keys;
@@ -1720,7 +1767,7 @@ __device__ void run_bidir_wmma(Problem p, uint32_t keys, float scale) {
     if (base < keys) {
 #pragma nounroll
       for (int tile = 0; tile < 2; ++tile) {
-        const B p_t = pack_p_t_from_u32(pt_hi[tile], half);
+        const B p_t = pack_p_t_from_u32<REG_Q>(pt_hi[tile], half);
         B p_tl;
         if constexpr (D == 64) p_tl = pack_p_t_from_u32(pt_lo[tile], half);
 #pragma unroll
@@ -1733,6 +1780,9 @@ __device__ void run_bidir_wmma(Problem p, uint32_t keys, float scale) {
           __builtin_memcpy(&value, &vlo, 16);
           __builtin_memcpy(reinterpret_cast<char*>(&value) + 16, &vhi, 16);
           output_t[panel] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(value, p_t, output_t[panel]);
+          if constexpr (REG_Q && (D == 128)) {
+            if (panel % 2 == 1) __builtin_amdgcn_sched_barrier(0);
+          }
           if constexpr (D == 64)
             output_t[panel] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(value, p_tl, output_t[panel]);
         }
@@ -1740,7 +1790,7 @@ __device__ void run_bidir_wmma(Problem p, uint32_t keys, float scale) {
     }
 
     if (has_next) {
-      if constexpr (D == 128) __syncthreads();
+      if constexpr (D == 128 && !REG_Q) __syncthreads();
 #pragma unroll
       for (int s = 0; s < LOADS; ++s) {
         const int vec = tid + s * 256;
