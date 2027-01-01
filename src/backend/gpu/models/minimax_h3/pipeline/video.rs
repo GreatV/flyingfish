@@ -920,15 +920,13 @@ impl VideoSession {
         )?
         .checked_add(entry_bytes)
         .context("resident video host extent overflow")?;
-        budget.charge_host(
-            "rgb_d2h_staging",
-            rgb_staging_bytes
-                .checked_add(crate::generate::prefill::pinned_host_overhead(
-                    rgb_staging_bytes,
-                ))
-                .context("rgb staging host overhead overflow")?,
-        )?;
-        budget.charge_host("video_request_host", request_host_bytes)?;
+        let pending_host = rgb_staging_bytes
+            .checked_add(crate::generate::prefill::pinned_host_overhead(
+                rgb_staging_bytes,
+            ))
+            .and_then(|bytes| bytes.checked_add(request_host_bytes))
+            .context("resident video pending host bytes overflow")?;
+        budget.charge_host("video_request_host", pending_host)?;
         let slots = decode_geometry.tiles.count();
         let cap = VideoDecoder::work_batch_cap(&device, &vae, decode_geometry.tile, slots)?;
         let one_tile = TileWork::charged_bytes(
@@ -1102,7 +1100,9 @@ impl VideoSession {
                 let work_budget = remaining - remaining % page;
                 let stage_and_work =
                     budget.device_available_after("video_stages", fixed + transient)?;
-                let host = budget.host_tier_budget();
+                let (host, setup_host_bytes) = budget.video_host_budget(pending_host, || {
+                    crate::backend::setup::host_memory(Path::new("/"))
+                })?;
                 let (batch, device_budget, priced, inputs, prices, alternatives) = visit
                     .price_groups(
                         (&vae, &decode_geometry, cap),
@@ -1190,6 +1190,7 @@ impl VideoSession {
                     "ffn": ffn.json(),
                     "device_budget": device_budget, "host_budget": host, "transient_bytes": transient,
                     "request_host_bytes": request_host_bytes,
+                    "setup_host_bytes": setup_host_bytes,
                     "pinned_host_overhead_bytes": pinned_host_overhead,
                     "deferred_supply_scratch_bytes": deferred_supply_scratch,
                     "shared_ffn_rgb_bytes": decode_geometry.rgb_bytes, "rgb_d2h_staging_bytes": rgb_staging_bytes,
