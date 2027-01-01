@@ -55,7 +55,7 @@ fn fused_batches_release_only_after_dma_and_drain_short_reads() -> Result<()> {
     std::fs::write(&path, &file)?;
     let catalogue = ExpertCatalogue::fused_batches(g, 2, &planes)?;
     assert!(ExpertCatalogue::fused_batches(g, 3, &planes).is_err());
-    let reader = DiskReader::open_native(&catalogue, dir.path(), 3, 2, Some((8192, false)))?;
+    let reader = DiskReader::open_native(&catalogue, dir.path(), 3, 2, 2, Some((8192, false)))?;
     let issue = |id: usize| reader.enqueue(&catalogue, (id / 2) as u32, (id % 2) as u32, id);
     let slots = [issue(0)?, issue(1)?, issue(2)?];
     assert!(reader.values(slots[0]).is_err());
@@ -87,6 +87,55 @@ fn fused_batches_release_only_after_dma_and_drain_short_reads() -> Result<()> {
     issue(1)?;
     issue(2)?;
     assert!(reader.await_read(first).is_err());
+    drop(reader);
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn scan_reads_stay_on_the_depth_threads_while_the_setup_uses_the_whole_pool() -> Result<()> {
+    let dir = temp_dir("scan-setup")?;
+    let g = ExpertGeometry {
+        hidden: 64,
+        intermediate: 64,
+        top_k: 1,
+        ..geometry()
+    };
+    let manifest = bf16_manifest(g, "fused", "fused", 138);
+    let planes: Vec<_> = (0..g.layers)
+        .map(|i| {
+            ["gate_up", "down"].map(|p| {
+                &manifest.entries[&format!("model.language_model.layers.{i}.mlp.experts.{p}_proj")]
+            })
+        })
+        .collect();
+    std::fs::write(dir.path().join("fused"), pattern(138 + 2 * 4 * 24576, 13))?;
+    let catalogue = ExpertCatalogue::fused_batches(g, 2, &planes)?;
+    let open = |depth, setup| {
+        DiskReader::open_native(&catalogue, dir.path(), 3, depth, setup, Some((8192, false)))
+    };
+    assert!(open(2, 1).is_err());
+    let reader = open(2, 5)?;
+    let thread_of = |setup: bool, sequence: usize| -> Result<std::thread::ThreadId> {
+        let ran = if setup {
+            reader.enqueue_setup(sequence, || Ok(std::thread::current().id()))?
+        } else {
+            reader.enqueue_layer(sequence, || Ok(std::thread::current().id()))?
+        };
+        ran.recv().context("layer reader stopped")?
+    };
+    let setup: std::collections::HashSet<_> = (0..5)
+        .map(|sequence| thread_of(true, sequence))
+        .collect::<Result<_>>()?;
+    assert_eq!(setup.len(), 5, "the pool setup must use every thread");
+    let scan: std::collections::HashSet<_> = (0..8)
+        .map(|sequence| thread_of(false, sequence))
+        .collect::<Result<_>>()?;
+    assert_eq!(scan.len(), 2, "scan reads must stay on the depth threads");
+    assert!(
+        scan.is_subset(&setup),
+        "the depth threads belong to the pool"
+    );
     drop(reader);
     Ok(())
 }

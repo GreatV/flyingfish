@@ -870,7 +870,7 @@ impl Model {
         for (i, &place) in placement.iter().enumerate() {
             if place == Placement::Pinned {
                 let (checkpoint, manifest) = (self.checkpoint.clone(), self.manifest.clone());
-                let read = pool.reader.disk.enqueue_layer(pending.len(), move || {
+                let read = pool.reader.disk.enqueue_setup(pending.len(), move || {
                     Layer::fill(&checkpoint, &manifest, i, half, budget.alignment)
                 })?;
                 pending.push((i, read));

@@ -12,11 +12,18 @@ impl Reader {
         chunk: usize,
         half: bool,
     ) -> Result<Self> {
+        use crate::generate::prefill::READER_COUNTS;
+        // Scan jobs stay on `workers` threads. The pool setup (ring slots, resident layers) uses one thread per
+        // processor available to the process, at most the largest probed reader count.
+        let setup = workers
+            .max(std::thread::available_parallelism().map_or(1, |n| n.get()))
+            .min(READER_COUNTS[READER_COUNTS.len() - 1]);
         let disk = DiskReader::open_native(
             catalogue,
             directory,
             u32::try_from(slots)?,
             workers,
+            setup,
             Some((chunk, half)),
         )?;
         Self::new(device, false, disk, catalogue)
