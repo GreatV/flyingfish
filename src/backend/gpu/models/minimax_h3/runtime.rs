@@ -783,7 +783,8 @@ impl Dit {
                 .checked_add(wscale)
                 .context("HyperFlow wscale bytes")?;
         }
-        let ffn_profile = FfnBlockProfile::from_manifest(spec, base.manifest, r, &d.info)?;
+        let ffn_profile =
+            FfnBlockProfile::from_manifest(spec, base.manifest, r, &d.info)?.with_visits(visits);
         let disk =
             ReadKind::Bounce.calibrate(&base.reader.dir, base.manifest, runtime.as_deref())?;
         let workers = disk.workers;

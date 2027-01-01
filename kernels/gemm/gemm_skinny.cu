@@ -695,6 +695,28 @@ extern "C" __global__ __launch_bounds__(256) void gemm_bf16_row_invariant_pitche
         W, X, Y, rows, out_features, in_features, alpha, beta, bias, bias_mode, swz, ldw, ldx);
 }
 
+// full[rows, cols] vs period_ref[row % period, col]; stats = [diffs, nonfinite, nonzero_blocks].
+extern "C" __global__ __launch_bounds__(256) void row_repeat_bit_equal_bf16(
+    const uint16_t* __restrict__ full, const uint16_t* __restrict__ period_ref,
+    uint64_t rows, uint64_t cols, uint64_t period, unsigned long long* __restrict__ stats) {
+    __shared__ unsigned int b_nz;
+    if (threadIdx.x == 0) b_nz = 0;
+    __syncthreads();
+    unsigned long long diffs = 0, nf = 0, nz = 0;
+    uint64_t cs = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint64_t cd = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t r = blockIdx.y; r < rows; r += gridDim.y) {
+        const uint16_t *fr = full + r * cols, *rr = period_ref + (r % period) * cols;
+        for (uint64_t c = cs; c < cols; c += cd) {
+            uint16_t g = fr[c];
+            if ((g & 0x7f80u) == 0x7f80u) nf += 1; else if ((g & 0x7fffu) != 0) nz = 1;
+            diffs += (g != rr[c]);
+        }
+    }
+    if (diffs) atomicAdd(&stats[0], diffs); if (nf) atomicAdd(&stats[1], nf); if (nz) atomicOr(&b_nz, 1u);
+    __syncthreads(); if (threadIdx.x == 0 && b_nz) atomicAdd(&stats[2], 1ull);
+}
+
 #else
 // Skinny GEMM on bf16 tensor cores: M activation rows share one streaming weight read.
 //   Y[m, out] = X[m, in] @ W[out, in]^T
