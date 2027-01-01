@@ -1086,6 +1086,9 @@ mod flight;
 pub struct DiskReader {
     // Drop joins all queued reads before freeing the slots and their plan.
     pool: ReadPool,
+    /// Threads that take scan jobs and layer reads. The pool holds more threads only for its setup.
+    #[cfg(any(test, feature = "cuda"))]
+    depth: usize,
     shards: Arc<BTreeMap<String, SpanReader>>,
     per_expert: usize,
     ring: Vec<AlignedSlot>,
@@ -1390,19 +1393,32 @@ fn fill_slot(
 
 impl DiskReader {
     pub fn open(catalogue: &ExpertCatalogue, model_dir: &Path, ring_slots: u32) -> Result<Self> {
-        Self::open_native(catalogue, model_dir, ring_slots, ring_slots as usize, None)
+        Self::open_native(
+            catalogue,
+            model_dir,
+            ring_slots,
+            ring_slots as usize,
+            ring_slots as usize,
+            None,
+        )
     }
 
+    /// `depth` threads take scan jobs and layer reads. The pool holds `setup` threads; its setup jobs use all of them.
     pub(crate) fn open_native(
         catalogue: &ExpertCatalogue,
         model_dir: &Path,
         ring_slots: u32,
         depth: usize,
+        setup: usize,
         scan: Option<(usize, bool)>,
     ) -> Result<Self> {
         ensure!(
             ring_slots > 0 && depth > 0 && depth <= ring_slots as usize,
             "invalid disk ring slots={ring_slots} depth={depth}"
+        );
+        ensure!(
+            setup >= depth,
+            "disk reader setup holds {setup} threads for depth {depth}"
         );
         let geometry = catalogue.geometry();
         let slot_bytes = usize::try_from(catalogue.slot_bytes())?;
@@ -1472,10 +1488,12 @@ impl DiskReader {
         let shards = Arc::new(shards);
         let pool = ReadPool::start(
             Arc::clone(&shards),
-            depth,
+            setup,
             (ring_slots as usize).div_ceil(depth),
         )?;
         let mut reader = Self {
+            #[cfg(any(test, feature = "cuda"))]
+            depth,
             shards,
             per_expert,
             ring: Vec::with_capacity(ring_slots as usize),
@@ -1488,7 +1506,7 @@ impl DiskReader {
         if scan.is_some() {
             let jobs = (0..ring_slots)
                 .map(|i| {
-                    reader.enqueue_layer(i as usize, move || {
+                    reader.enqueue_setup(i as usize, move || {
                         AlignedBytes::new_touched(bytes, ring_align).map(AlignedSlot::from_bytes)
                     })
                 })
@@ -1561,6 +1579,8 @@ impl DiskReader {
             .map(|_| AlignedSlot::new(slot_bytes, RING_ALIGN))
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
+            #[cfg(any(test, feature = "cuda"))]
+            depth: 0,
             shards: Arc::new(shards),
             per_expert,
             ring,
@@ -1574,6 +1594,8 @@ impl DiskReader {
     #[cfg(test)]
     fn detached(shards: BTreeMap<String, SpanReader>) -> Self {
         Self {
+            #[cfg(any(test, feature = "cuda"))]
+            depth: 0,
             shards: Arc::new(shards),
             per_expert: 0,
             ring: Vec::new(),
@@ -1717,17 +1739,37 @@ impl DiskReader {
         u32::try_from(slot).context("disk ring slot exceeds u32")
     }
 
+    /// The job runs on the thread that takes scan `sequence`.
     #[cfg(feature = "cuda")]
     pub(crate) fn enqueue_layer<T: Send + 'static>(
         &self,
         sequence: usize,
         read: impl FnOnce() -> Result<T> + Send + 'static,
     ) -> Result<mpsc::Receiver<Result<T>>> {
+        self.send_layer(sequence % self.depth, read)
+    }
+
+    /// The job runs on the next thread of the whole pool in turn.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn enqueue_setup<T: Send + 'static>(
+        &self,
+        sequence: usize,
+        read: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<mpsc::Receiver<Result<T>>> {
+        self.send_layer(sequence % self.pool.txs.len(), read)
+    }
+
+    #[cfg(feature = "cuda")]
+    fn send_layer<T: Send + 'static>(
+        &self,
+        thread: usize,
+        read: impl FnOnce() -> Result<T> + Send + 'static,
+    ) -> Result<mpsc::Receiver<Result<T>>> {
         let (tx, rx) = mpsc::channel();
         let job = ReadCmd::Layer(Box::new(move || {
             let _ = tx.send(read());
         }));
-        self.pool.txs[sequence % self.pool.txs.len()]
+        self.pool.txs[thread]
             .send(job)
             .map_err(|_| anyhow::anyhow!("layer reader stopped"))?;
         Ok(rx)
@@ -1765,7 +1807,7 @@ impl DiskReader {
             #[cfg(all(test, feature = "cuda"))]
             census: false,
         };
-        if self.pool.txs[sequence % self.pool.txs.len()]
+        if self.pool.txs[sequence % self.depth]
             .send(ReadCmd::Fill(job))
             .is_err()
         {
