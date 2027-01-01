@@ -8,6 +8,7 @@ use crate::backend::gpu::models::minimax_h3::H3Budget;
 use crate::backend::gpu::models::minimax_h3::launch::BlockContext;
 use crate::backend::gpu::ops::blas::Blas;
 use crate::backend::gpu::ops::common as ops;
+use crate::backend::gpu::ops::linear::LinearBiasMode;
 use crate::models::minimax_h3::H3Spec;
 use anyhow::{Result, bail, ensure};
 use half::bf16;
@@ -163,11 +164,17 @@ pub(super) fn prepare_image_wide(
 }
 
 pub(super) fn bind_vae_group(
-    _: &mut Blas,
+    blas: &mut Blas,
     _: (usize, usize),
-    _: (usize, usize),
-    _: [u32; 2],
-    _: Tensor<bf16, 1>,
+    (active, stride): (usize, usize),
+    shape: [u32; 2],
+    bias: Tensor<bf16, 1>,
 ) -> Option<Result<()>> {
-    None
+    // One tile is the canonical row count for every full and partial group.
+    Some(blas.prepare_biased_invariant(
+        (active * stride, stride),
+        shape,
+        bias,
+        LinearBiasMode::BeforeOutputRound,
+    ))
 }
