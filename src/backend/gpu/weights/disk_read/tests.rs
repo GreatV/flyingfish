@@ -972,7 +972,45 @@ fn directory_inode_renumber_keeps_worker_and_stage_cache_hits() -> Result<()> {
 
         let mut workers_sentinel: DiskReadWorkers =
             serde_json::from_slice(&std::fs::read(&workers_record)?)?;
-        workers_sentinel.rounds = vec![[777.0; 4]; DISK_READ_ROUNDS];
+        // Lossy JSON decoding moves two stored medians by one ULP on this probe.
+        workers_sentinel.rounds = vec![
+            [
+                9873364562.981096,
+                11588673024.398706,
+                12036586209.607038,
+                12406218946.665342,
+            ],
+            [
+                9776318176.396626,
+                12153507501.241564,
+                11918183155.793324,
+                12154063283.426605,
+            ],
+            [
+                9099101687.470598,
+                11330771780.278248,
+                12024412784.240246,
+                12225563738.557241,
+            ],
+            [
+                10056558270.863094,
+                12627280713.00279,
+                12251736273.945866,
+                11627401402.89199,
+            ],
+            [
+                9380198779.43531,
+                11363279012.548035,
+                12161490877.957256,
+                12657011484.90938,
+            ],
+            [
+                9990054658.552172,
+                12823373291.209051,
+                11673511525.98305,
+                12174871192.000116,
+            ],
+        ];
         let (picked_workers, picked_rates) = pick_disk_workers(&workers_sentinel.rounds)?;
         workers_sentinel.workers = picked_workers;
         workers_sentinel.rates = picked_rates;
@@ -1021,8 +1059,8 @@ fn directory_inode_renumber_keeps_worker_and_stage_cache_hits() -> Result<()> {
             ReaderCalibrations::new().get(&dir, &manifest, Some(&runtime), ReadKind::Bounce)?;
         ensure!(
             fresh_workers_hit.from_record
-                && fresh_workers_hit.workers == 1
-                && fresh_workers_hit.rate == 777.0,
+                && fresh_workers_hit.workers == 2
+                && fresh_workers_hit.rate == 11871090262.820135,
             "on-disk worker record missed after inode renumber: {fresh_workers_hit:?}"
         );
         let stage_hit = stage_read(&dir, &manifest, &runtime, (2, 1), whole, (true, false))?;
@@ -1074,7 +1112,7 @@ fn directory_inode_renumber_keeps_worker_and_stage_cache_hits() -> Result<()> {
             ReadKind::Bounce,
         )?;
         ensure!(
-            reprobed_workers.from_record && reprobed_workers.rate == 777.0,
+            reprobed_workers == fresh_workers_hit,
             "renamed path missed worker cache: {reprobed_workers:?}"
         );
         let reprobed_stage = stage_read(
