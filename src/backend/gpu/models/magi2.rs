@@ -518,6 +518,7 @@ enum Batch {
 }
 
 struct SupplyPlan {
+    staging: usize,
     width: usize,
     device: usize,
     host: usize,
@@ -547,8 +548,8 @@ pub struct ExpertPool {
     width: usize,
     gate_bytes: usize,
     events: Events,
-    consumed: [Option<Ticket>; 2],
-    ready: Option<(usize, usize, Ticket)>,
+    consumed: Vec<Option<Ticket>>,
+    ready: VecDeque<(usize, usize, Ticket)>,
     loaded: u64,
 }
 

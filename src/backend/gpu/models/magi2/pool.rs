@@ -27,6 +27,7 @@ impl ExpertPool {
         plan: SupplyPlan,
     ) -> Result<Self> {
         let SupplyPlan {
+            staging,
             width,
             device,
             host,
@@ -57,7 +58,11 @@ impl ExpertPool {
         let bytes = usize::try_from(catalogue.slot_bytes())?;
         let count = planes.len() * catalogue.geometry().experts as usize;
         ensure!(
-            device + host <= count && ring >= depth,
+            device + host <= count
+                && staging >= 2
+                && ring > staging
+                && ring >= depth
+                && (staging == 2 || (device == 0 && staging <= m.heads * m.experts / width)),
             "invalid expert placement"
         );
         let reader = Reader::scan(
@@ -70,7 +75,11 @@ impl ExpertPool {
             rt.half,
         )?;
         let copy = rt.device.ctx.new_stream()?;
-        let slots = if device == count { device } else { device + 2 };
+        let slots = if device == count {
+            device
+        } else {
+            device + staging
+        };
         let entries = (0..slots)
             .map(|_| unsafe { allocate(&copy, bytes) }.context("MAGI-2 expert staging"))
             .collect::<Result<Vec<_>>>()?;
@@ -107,9 +116,9 @@ impl ExpertPool {
             issued: 0,
             width,
             gate_bytes,
-            events: Events::new(&rt.device.ctx, ring + 5)?,
-            consumed: [None, None],
-            ready: None,
+            events: Events::new(&rt.device.ctx, ring + staging + 3)?,
+            consumed: (0..staging).map(|_| None).collect(),
+            ready: VecDeque::with_capacity(staging),
             loaded: 0,
             turn: 0,
             failed: false,
@@ -120,7 +129,7 @@ impl ExpertPool {
                 continue;
             }
             pool.enqueue(i)?;
-            if pool.pending.len() >= ring.saturating_sub(2).max(1) {
+            if pool.pending.len() >= ring - staging {
                 pool.load_resident(&rt.device, bytes)?;
             }
         }
@@ -171,9 +180,7 @@ impl ExpertPool {
 
     /// The fixed scan has no dependency on the current route histogram.
     fn pump(&mut self) -> Result<()> {
-        let limit = (self.reader.disk.ring_slots() as usize)
-            .saturating_sub(2)
-            .max(1);
+        let limit = self.reader.disk.ring_slots() as usize - self.consumed.len();
         while self.pending.len() < limit && self.issued < self.order.len() {
             self.enqueue(self.order[self.issued])?;
         }
@@ -182,7 +189,7 @@ impl ExpertPool {
 
     pub(super) fn start(&mut self) -> Result<()> {
         ensure!(
-            !self.failed && self.ready.is_none() && self.pending.is_empty(),
+            !self.failed && self.ready.is_empty() && self.pending.is_empty(),
             "previous expert scan incomplete"
         );
         self.failed = true;
@@ -199,11 +206,11 @@ impl ExpertPool {
             return Ok(());
         }
         let turn = self.turn;
-        self.turn ^= 1;
+        self.turn = (turn + 1) % self.consumed.len();
         if let Some(last) = self.consumed[turn].take() {
             self.copy.wait(&last.event)?;
         }
-        let dst = self.entries.len() - 2 + turn;
+        let dst = self.entries.len() - self.consumed.len() + turn;
         let entry = &mut self.entries[dst];
         let ticket = match batch {
             Batch::Host(i) => {
@@ -226,8 +233,23 @@ impl ExpertPool {
             }
             Batch::Device(_) => unreachable!(),
         };
-        self.ready = Some((id, dst, ticket));
+        self.ready.push_back((id, dst, ticket));
         Ok(())
+    }
+
+    pub(super) fn prefetch(&mut self) -> Result<()> {
+        if self.consumed.len() > 2 {
+            let first = self.ready.front().context("missing layer start")?.0;
+            for id in first + 1..first + self.consumed.len() {
+                self.stage(id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn current_slot(&self) -> usize {
+        let n = self.consumed.len();
+        (self.turn + n - 1 - self.ready.len()) % n
     }
 
     pub(super) fn acquire(
@@ -250,9 +272,11 @@ impl ExpertPool {
         let entry = match *self.batches.get(id).context("expert batch outside plan")? {
             Batch::Device(slot) => slot,
             _ => {
-                let (expected, slot, done) = self.ready.take().context("missing expert upload")?;
+                let (expected, slot, done) =
+                    self.ready.pop_front().context("missing expert upload")?;
                 ensure!(
-                    expected == id,
+                    expected == id
+                        && slot == self.entries.len() - self.consumed.len() + self.current_slot(),
                     "wrong expert upload {expected}, expected {id}"
                 );
                 s.wait(&done.event)?;
@@ -265,18 +289,27 @@ impl ExpertPool {
 
     pub(super) fn release(&mut self, s: &Arc<CudaStream>, id: usize) -> Result<()> {
         if !matches!(self.batches[id], Batch::Device(_)) {
-            self.consumed[self.turn ^ 1] = Some(self.events.record(s)?);
+            let slot = self.current_slot();
+            self.consumed[slot] = Some(self.events.record(s)?);
         }
         Ok(())
     }
 
     pub(super) fn advance(&mut self, id: usize) -> Result<()> {
-        self.stage(id + 1)
+        let n = self.consumed.len();
+        if n == 2 {
+            return self.stage(id + 1);
+        }
+        let per_layer = self.batches.len() / self.indices.len();
+        if id % per_layer + n <= per_layer {
+            self.stage(id + n)?;
+        }
+        Ok(())
     }
 
     pub(super) fn finish(&mut self) -> Result<()> {
         ensure!(
-            self.pending.is_empty() && self.issued == self.order.len() && self.ready.is_none(),
+            self.pending.is_empty() && self.issued == self.order.len() && self.ready.is_empty(),
             "unconsumed expert batches"
         );
         self.failed = false;
@@ -347,14 +380,84 @@ impl SupplyBudget {
             .unwrap_or(0)
     }
 
-    fn staging(&self, spec: &Magi2Spec, batch: usize) -> usize {
+    pub(super) fn pinned_layer(&self, bytes: usize) -> usize {
+        (bytes + 12).next_multiple_of(self.alignment)
+    }
+
+    pub(super) fn pin(
+        &self,
+        n: usize,
+        bytes: usize,
+        space: usize,
+        ram: &mut usize,
+        leaves: &mut usize,
+    ) -> usize {
+        let leaf = pinned_mapping_bytes(1, bytes, 1, self.unified);
+        let mut take = n.min(*ram / host_charge(bytes));
+        if let Some(limit) =
+            ((space / self.page * self.page).saturating_sub(*leaves)).checked_div(leaf)
+        {
+            take = take.min(limit);
+        }
+        *leaves += take * leaf;
+        *ram -= take * host_charge(bytes);
+        take
+    }
+
+    // (GPU staging slots, ring slots). Per-layer upload spill caps staging; overlap must exceed extra disk time.
+    // dma and disk are bytes/s. expert_time is seconds per layer.
+    pub(super) fn rolling(
+        &self,
+        spec: &Magi2Spec,
+        tables: &[usize],
+        (space, ram): (usize, usize),
+        (batch, per_layer, workers, target): (usize, usize, usize, usize),
+        (disk, dma, expert_time): (f64, f64, f64),
+    ) -> (usize, usize) {
+        let m = &spec.moe;
+        let ring_len = batch + 2 * self.alignment;
+        let stride = batch.next_multiple_of(self.page);
+        let buffer = m
+            .layers
+            .iter()
+            .map(|&i| self.buffer(spec, i))
+            .max()
+            .unwrap_or(0);
+        let layers = tables.iter().sum::<usize>();
+        let spill = per_layer as f64 - dma * expert_time / batch as f64;
+        for d in (3..=per_layer.min(spill.ceil() as usize)).rev() {
+            let overlap = (d - 1) as f64 * batch as f64 / dma;
+            if overlap * disk * m.layers.len() as f64 <= layers as f64 {
+                break;
+            }
+            let Some(space) = space.checked_sub((d * stride).next_multiple_of(self.segment)) else {
+                continue;
+            };
+            let (mut ram, mut leaves) = (ram, 0);
+            let mut pin = |n, b| self.pin(n, b, space, &mut ram, &mut leaves);
+            if pin(2, buffer) < 2
+                || tables.iter().enumerate().any(|(i, &bytes)| {
+                    !m.layers.contains(&i) && pin(1, self.pinned_layer(bytes)) == 0
+                })
+            {
+                continue;
+            }
+            let r = pin((target - 2 + d).max(per_layer), ring_len);
+            if r >= per_layer && r >= workers + d {
+                return (d, r);
+            }
+        }
+        (2, target)
+    }
+
+    pub(super) fn staging(&self, spec: &Magi2Spec, batch: usize) -> usize {
         (2 * batch.next_multiple_of(self.page)).next_multiple_of(self.segment)
             + pinned_mapping_bytes(3, batch + 2 * self.alignment, self.page, self.unified)
             + pinned_mapping_bytes(2, self.largest(spec), self.page, self.unified)
     }
 
     // Two time vectors, RoPE, time embedding and three Euler buffers beyond the live inputs.
-    fn forward_host_bytes(spec: &Magi2Spec, rows: [usize; 3]) -> usize {
+    pub(super) fn forward_host_bytes(spec: &Magi2Spec, rows: [usize; 3]) -> usize {
         let time = crate::models::magi2::SamplerConfig::OFFICIAL.time_channels;
         let extra = 3 * (rows[0] * spec.video_in + rows[1] * spec.audio_in);
         4 * (rows.iter().sum::<usize>() * (2 + spec.rotary_dim() + time) + extra)
@@ -591,6 +694,15 @@ impl Model {
             self.supply_pause(rows, blocks, width)
                 .context("MAGI-2 supply probe")?
         };
+        let scan = batch * (m.heads * m.experts / width);
+        let dma = if !unified && rate * pause >= scan as f64 {
+            Some(crate::backend::gpu::calibrate::pinned_h2d_rate(
+                &self.rt.device,
+                self.rt.blas.runtime(),
+            )?)
+        } else {
+            None
+        };
         model::trim(&self.rt.device)?;
         let free = self.rt.device.ctx.mem_get_info()?.0;
         let (width, mut gpu, batch, keep, blocks) = plan(free)?;
@@ -613,20 +725,25 @@ impl Model {
             .max(workers + 2)
             .min(count.max(3));
         let ring_len = batch + 2 * budget.alignment;
-        let pinned = |bytes: usize| (bytes + 12).next_multiple_of(budget.alignment);
         let max = budget.largest(spec);
         let map = pinned_mapping_bytes(2, max, page, unified);
-        let mut leaves = 0;
-        let mut pin = |n: usize, bytes, space: usize, ram: &mut usize| {
-            let leaf = pinned_mapping_bytes(1, bytes, 1, unified);
-            let mut take = n.min(*ram / host_charge(bytes));
-            if let Some(limit) = ((space / page * page).saturating_sub(leaves)).checked_div(leaf) {
-                take = take.min(limit);
-            }
-            leaves += take * leaf;
-            *ram -= take * host_charge(bytes);
-            take
+        let per_layer = count / m.layers.len();
+        let tables: Vec<_> = (0..spec.layers)
+            .map(|i| layer_weight_bytes(&self.manifest, i))
+            .collect();
+        let (staging, target) = match dma {
+            Some(bandwidth) => budget.rolling(
+                spec,
+                &tables,
+                (gpu - keep, ram),
+                (batch, per_layer, workers, target),
+                (rate, bandwidth, expert_time),
+            ),
+            None => (2, target),
         };
+        let mut leaves = 0;
+        let mut pin =
+            |n, bytes, space, ram: &mut usize| budget.pin(n, bytes, space, ram, &mut leaves);
         let reserved = if unified { keep + slots } else { 0 };
         ram -= reserved + 2 * host_charge(max);
         let ring = pin(
@@ -653,33 +770,45 @@ impl Model {
             .filter(|(name, _)| !name.starts_with("block.layers."))
             .map(|(_, e)| e.bytes)
             .sum();
-        for &i in &order {
+        for &i in order.iter().take_while(|_| staging == 2) {
             let bytes = streamed_layer_bytes(spec, i, page);
             streamed[i] = false;
             let pool = (layer + bytes + 2 * stride).next_multiple_of(segment);
             if pool + reserve(&streamed) + ring_map <= gpu {
                 layer += bytes;
                 placement[i] = Placement::Device;
-                resident += layer_weight_bytes(&self.manifest, i);
+                resident += tables[i];
             } else {
                 streamed[i] = true;
             }
         }
         let keep = reserve(&streamed);
-        let slots = (((gpu - keep - ring_map) / segment * segment - layer) / stride).min(count);
-        let device = if slots == count { count } else { slots - 2 };
+        let slots = if staging == 2 {
+            (((gpu - keep - ring_map) / segment * segment - layer) / stride).min(count)
+        } else {
+            staging
+        };
+        let device = if staging == 2 && slots == count {
+            count
+        } else {
+            slots - staging
+        };
         let pooled = (layer + slots * stride).next_multiple_of(segment);
         let space = gpu - keep - pooled;
         order.retain(|&i| placement[i] == Placement::Disk);
         order.sort_by_key(|&i| std::cmp::Reverse(budget.buffer(spec, i)));
-        let size = |n| order.get(n).map_or(0, |&i| budget.buffer(spec, i));
-        let single = size(0) > 2 * size(1);
-        let buffer = size(usize::from(single));
-        if single {
-            let i = order[0];
-            let bytes = layer_weight_bytes(&self.manifest, i);
+        let pinned = if staging > 2 {
+            order.sort_by_key(|i| m.layers.contains(i));
+            spec.layers - m.layers.len()
+        } else {
+            let size = |n| order.get(n).map_or(0, |&i| budget.buffer(spec, i));
+            usize::from(size(0) > 2 * size(1))
+        };
+        let buffer = order.get(pinned).map_or(0, |&i| budget.buffer(spec, i));
+        for &i in &order[..pinned] {
+            let bytes = tables[i];
             ensure!(
-                pin(1, pinned(bytes), space, &mut ram) == 1,
+                pin(1, budget.pinned_layer(bytes), space, &mut ram) == 1,
                 "no space for largest layer"
             );
             placement[i] = Placement::Pinned;
@@ -695,20 +824,21 @@ impl Model {
         for i in order {
             let p = &mut placement[i];
             if *p == Placement::Disk {
-                let bytes = layer_weight_bytes(&self.manifest, i);
-                if pin(1, pinned(bytes), space, &mut ram) == 1 {
+                let bytes = tables[i];
+                if pin(1, budget.pinned_layer(bytes), space, &mut ram) == 1 {
                     resident += bytes;
                     *p = Placement::Pinned;
                 }
             }
         }
-        let depth = workers.min(ring - 2);
+        ensure!(staging == 2 || ring == target, "incomplete rolling ring");
+        let depth = workers.min(ring - staging);
         let host = pin(count - device, batch, space, &mut ram);
         let disk = placement.iter().filter(|p| **p == Placement::Disk).count();
         if crate::backend::diagnostics_enabled() {
             eprintln!(
                 "{}",
-                serde_json::json!({"expert_supply":{"width":width,"ring":ring,"workers":depth,
+                serde_json::json!({"expert_supply":{"staging":staging,"dma":dma,"width":width,"ring":ring,"workers":depth,
                 "ring_bytes":ring*host_charge(ring_len),"device_batches":device,"host_batches":host,
                 "start_free":available.0,"layer_bytes":layer,"slot_bytes":slots*stride,
                 "calibration_bytes":available.0.saturating_sub(free),"mapping_bytes":leaves.next_multiple_of(page),
@@ -719,6 +849,7 @@ impl Model {
             );
         }
         let mut pool = self.supply(SupplyPlan {
+            staging,
             width,
             device,
             host,
@@ -796,6 +927,7 @@ impl ExpertPool {
                 layer.experts.clone().context("not an expert layer")?,
             )],
             SupplyPlan {
+                staging: 2,
                 width,
                 device,
                 host: 0,

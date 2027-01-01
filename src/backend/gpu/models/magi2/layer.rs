@@ -499,6 +499,7 @@ impl Layer {
                 .arg(&i32_of(k)?)
                 .launch(across(assignments)?)?;
         }
+        pool.prefetch()?;
         let counts: Vec<i32> = s.clone_dtoh(&*m.counts)?;
         let fault: Vec<i32> = s.clone_dtoh(&*m.fault)?;
         ensure!(
