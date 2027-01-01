@@ -383,6 +383,44 @@ impl DecoderVisitCost {
     }
 }
 
+/// Remaining device room for resident video decoder tile work after stages and, on one pool,
+/// the chosen placement's supply ring, disk scratch, pinned metadata, and decoder preload ring.
+pub(super) fn resident_work_room(
+    (work_budget, stage_and_work, supply_mapping): (usize, usize, usize),
+    stages: &[crate::generate::prefill::DenseStage<'_>; 3],
+    priced: &crate::generate::prefill::PricedDense,
+    unified_pool: bool,
+) -> Result<(usize, usize, usize, usize)> {
+    let stages_device: usize = priced.device_bytes.iter().sum();
+    let (priced_host, pinned_host, deferred_supply_scratch) = priced_host_bytes(stages, priced)?;
+    let pinned_host_overhead = crate::generate::prefill::pinned_host_overhead(pinned_host);
+    let pooled_extra = if unified_pool {
+        let preload = if priced.keeps_preload_ring && priced.plans[2].resident_bytes > 0 {
+            stages[2].resident_preload_bytes
+        } else {
+            0
+        };
+        priced_host
+            .checked_add(pinned_host_overhead)
+            .and_then(|n| n.checked_add(preload))
+            .context("resident video pooled stage bytes overflow")?
+    } else {
+        0
+    };
+    let work_room = work_budget.min(
+        stage_and_work
+            .saturating_sub(supply_mapping)
+            .saturating_sub(stages_device)
+            .saturating_sub(pooled_extra),
+    );
+    Ok((
+        work_room,
+        priced_host,
+        pinned_host_overhead,
+        deferred_supply_scratch,
+    ))
+}
+
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 pub(super) fn pre_fault_bytes(len: usize) -> Result<Vec<u8>> {
     let mut buffer = vec![0u8; len];
@@ -1007,10 +1045,8 @@ impl VideoSession {
         #[cfg(all(test, feature = "cuda"))]
         let mut reader_prices = None;
         let mut later = None;
-        let can_pad_vae = (
-            sample_blas.pad_biased_input(vae.dim),
-            sample_blas.pad_biased_input(vae.ffn),
-        );
+        let can_pad_vae =
+            super::super::vae::TilePad::eligibility(&sample_blas, &vae, decode_geometry.tile)?;
         let mut transform = prepare_transformer(
             (&device, &mut sample_blas, &mut budget),
             (&transformer, lora, gguf),
@@ -1120,11 +1156,13 @@ impl VideoSession {
                     )?;
                 let decoder_visits = decode_geometry.chunks * slots.div_ceil(batch);
                 let stages_device: usize = priced.device_bytes.iter().sum();
-                let work_room = work_budget.min(
-                    stage_and_work
-                        .saturating_sub(supply_mapping)
-                        .saturating_sub(stages_device),
-                );
+                let (work_room, priced_host, pinned_host_overhead, deferred_supply_scratch) =
+                    resident_work_room(
+                        (work_budget, stage_and_work, supply_mapping),
+                        &stages,
+                        &priced,
+                        budget.unified_pool,
+                    )?;
                 let (decoder_pad, decoder_pad_reason) = super::super::vae::TilePad::derive(
                     &vae,
                     decode_geometry.tile,
@@ -1169,10 +1207,6 @@ impl VideoSession {
                         .context("resident video stage device sum overflow")?,
                 )?;
                 budget.require_device("video_transient", transient)?;
-                let (priced_host, pinned_host, deferred_supply_scratch) =
-                    priced_host_bytes(&stages, &priced)?;
-                let pinned_host_overhead =
-                    crate::generate::prefill::pinned_host_overhead(pinned_host);
                 budget.charge_host(
                     "video_resident_stages",
                     priced_host

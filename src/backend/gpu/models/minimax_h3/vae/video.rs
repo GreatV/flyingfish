@@ -198,15 +198,13 @@ impl VideoDecoder {
         let work_budget = budget.device_available_after("video_vae_work", mandatory)?;
         let cap = Self::work_batch_cap(d, spec, tile, tiles.count())?;
         let (batch, base_bytes) = Self::work_batch(spec, tile, tiles.count(), cap, work_budget)?;
+        let can_pad = TilePad::eligibility(blas, spec, tile)?;
         let (pad, pad_reason) = TilePad::derive(
             spec,
             tile,
             (batch, tiles.count(), 1, 0),
             work_budget,
-            (
-                blas.pad_biased_input(spec.dim),
-                blas.pad_biased_input(spec.ffn),
-            ),
+            can_pad,
         )?;
         let bytes = TileWork::charged_bytes(spec, tile, batch, tiles.count(), 1, 0, pad)?;
         budget.charge_device("video_vae_work", bytes)?;

@@ -320,6 +320,27 @@ impl TilePad {
         norm_2d: false,
     };
 
+    pub(in crate::backend::gpu::models::minimax_h3) fn eligibility(
+        blas: &Blas,
+        spec: &VaeSpec,
+        tile: (usize, usize, usize),
+    ) -> Result<(bool, bool)> {
+        let tokens = tile.0 * tile.1 * tile.2 + spec.registers + 1;
+        let (dim, ffn) = (spec.dim, spec.ffn);
+        for (output, input) in [(dim, dim), (2 * ffn, dim), (dim, ffn)] {
+            blas.bind_biased_invariant_family(
+                tokens,
+                output,
+                input,
+                LinearBiasMode::BeforeOutputRound,
+            )?;
+        }
+        Ok((
+            blas.pad_biased_input(tokens, dim, dim) && blas.pad_biased_input(tokens, 2 * ffn, dim),
+            blas.pad_biased_input(tokens, dim, ffn),
+        ))
+    }
+
     pub(in crate::backend::gpu::models::minimax_h3) fn derive(
         spec: &VaeSpec,
         shape: (usize, usize, usize),

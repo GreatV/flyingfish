@@ -1834,3 +1834,30 @@ fn positive_compute_units_rejects_zero_and_negative() -> Result<()> {
     assert!(positive_compute_units(-1).is_err());
     Ok(())
 }
+
+#[test]
+fn pad_biased_input_requires_wmma_row_family() {
+    let library = RowFamily::Library {
+        algorithm: Algorithm::default(),
+        index: 0,
+    };
+    for input in [2048, 8192] {
+        assert!(!Blas::pad_biased_eligible(true, input, Some(library)));
+        assert!(!Blas::pad_biased_eligible(true, input, None));
+        assert!(!Blas::pad_biased_eligible(
+            false,
+            input,
+            Some(RowFamily::Wmma)
+        ));
+        assert!(Blas::pad_biased_eligible(
+            true,
+            input,
+            Some(RowFamily::Wmma)
+        ));
+    }
+    assert!(!Blas::pad_biased_eligible(
+        true,
+        1024,
+        Some(RowFamily::Wmma)
+    ));
+}

@@ -2402,8 +2402,9 @@ fn video_vae_pad_invariance_gpu() -> Result<()> {
     )?;
     let blas_probe = Blas::new(Arc::clone(s))?;
     if s.context().architecture() == "gfx1151" {
+        let (can_dim, can_ffn) = TilePad::eligibility(&blas_probe, &spec, shape)?;
         ensure!(
-            blas_probe.pad_biased_input(spec.dim) && blas_probe.pad_biased_input(spec.ffn),
+            can_dim && can_ffn,
             "RUNNER_FAIL gfx1151 must support biased 4K row pad"
         );
         let mut work_budget = H3Budget::sample(&d)?;
@@ -2423,6 +2424,64 @@ fn video_vae_pad_invariance_gpu() -> Result<()> {
             "DEFECT gfx1151 video decoder did not enable both pads: {:?}",
             derived.pad
         );
+        #[cfg(feature = "rocm")]
+        {
+            let tokens = shape.0 * shape.1 * shape.2 + spec.registers + 1;
+            let blas_lib = Blas::new(Arc::clone(s))?;
+            for (output, input) in [
+                (spec.dim, spec.dim),
+                (2 * spec.ffn, spec.dim),
+                (spec.dim, spec.ffn),
+            ] {
+                blas_lib.force_invariant_library_for_test(
+                    tokens,
+                    output,
+                    input,
+                    LinearBiasMode::BeforeOutputRound,
+                );
+            }
+            let mut lib_budget = H3Budget::sample(&d)?;
+            let lib_work = decoder.work(
+                &d,
+                &blas_lib,
+                &tiles,
+                (
+                    spec.chunk_latents() + spec.overlap_latents(),
+                    768 / spec.spatial_ratio,
+                    1344 / spec.spatial_ratio,
+                ),
+                &mut lib_budget,
+            )?;
+            ensure!(
+                lib_work.pad == TilePad::NONE,
+                "DEFECT library row families must disable video VAE pad: {:?}",
+                lib_work.pad
+            );
+            let blas_partial = Blas::new(Arc::clone(s))?;
+            blas_partial.force_invariant_library_for_test(
+                tokens,
+                2 * spec.ffn,
+                spec.dim,
+                LinearBiasMode::BeforeOutputRound,
+            );
+            let mut partial_budget = H3Budget::sample(&d)?;
+            let partial_work = decoder.work(
+                &d,
+                &blas_partial,
+                &tiles,
+                (
+                    spec.chunk_latents() + spec.overlap_latents(),
+                    768 / spec.spatial_ratio,
+                    1344 / spec.spatial_ratio,
+                ),
+                &mut partial_budget,
+            )?;
+            ensure!(
+                !partial_work.pad.norm_2d && partial_work.pad.ffn_down,
+                "DEFECT ff_in library row family must disable norm_2d only: {:?}",
+                partial_work.pad
+            );
+        }
     }
     let mut reference = BTreeMap::new();
     let mut defects = 0;

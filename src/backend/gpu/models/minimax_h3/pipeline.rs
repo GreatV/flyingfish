@@ -695,7 +695,7 @@ pub use video::VideoSession;
 #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 use video::{
     DecoderVisitCost, VideoDecodeGeometry, pre_fault_bytes, readback_pinned_chunks,
-    with_readback_pointer,
+    resident_work_room, with_readback_pointer,
 };
 
 #[cfg(test)]

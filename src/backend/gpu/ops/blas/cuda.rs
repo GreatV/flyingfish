@@ -1931,7 +1931,22 @@ impl Blas {
         false
     }
 
-    pub(crate) fn pad_biased_input(&self, _input: usize) -> bool {
+    pub(crate) fn bind_biased_invariant_family(
+        &self,
+        _canonical_rows: usize,
+        _output: usize,
+        _input: usize,
+        _mode: crate::backend::gpu::ops::linear::LinearBiasMode,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    pub(crate) fn pad_biased_input(
+        &self,
+        _canonical_rows: usize,
+        _output: usize,
+        _input: usize,
+    ) -> bool {
         false
     }
 

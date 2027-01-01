@@ -1700,7 +1700,6 @@ impl Blas {
         &self,
         canonical_rows: usize,
         [output, input]: [usize; 2],
-        lt_bias: Option<u64>,
         mode: Option<LinearBiasMode>,
     ) -> Result<RowFamily> {
         let key = (canonical_rows, output, input, mode);
@@ -1712,8 +1711,9 @@ impl Blas {
             output,
             input,
         };
+        let has_bias = mode == Some(LinearBiasMode::BeforeOutputRound);
         let output_f32 = mode == Some(LinearBiasMode::AfterOutputRound);
-        let family = self.qualify_row_family(shape, lt_bias, output_f32, false, &[0.0])?;
+        let family = self.qualify_row_family(shape, has_bias, output_f32, false, &[0.0])?;
         self.invariant_families.borrow_mut().insert(key, family);
         Ok(family)
     }
@@ -1738,7 +1738,6 @@ impl Blas {
         let family = self.qualify_invariant_family(
             canonical_rows,
             [shape.output, shape.input],
-            lt_bias,
             bias.is_some().then_some(mode),
         )?;
         match family {
@@ -2490,16 +2489,14 @@ impl Blas {
     fn qualify_row_family(
         &self,
         shape: LinearShape,
-        lt_bias: Option<u64>,
+        has_bias: bool,
         output_f32: bool,
         lower_wave: bool,
         check_betas: &[f32],
     ) -> Result<RowFamily> {
         use super::{ROW_INVARIANCE_ROWS_A, ROW_INVARIANCE_ROWS_B, RowInvarianceProbe};
 
-        let candidates = self.lt_heuristics(shape, 0, lt_bias, output_f32)?;
-        let probe_bias = lt_bias
-            .is_some()
+        let probe_bias = has_bias
             .then(|| self.stream.alloc_zeros::<bf16>(shape.output))
             .transpose()?;
         let (probe_bias_ptr, _probe_bias_guard) = match probe_bias.as_ref() {
@@ -2509,6 +2506,7 @@ impl Blas {
             }
             None => (None, None),
         };
+        let candidates = self.lt_heuristics(shape, 0, probe_bias_ptr, output_f32)?;
         let want = if lower_wave { 2 } else { 1 };
         let mut static_survivors = 0usize;
         let mut probe_bf16: Option<RowInvarianceProbe<bf16>> = None;
@@ -2765,8 +2763,62 @@ impl Blas {
             && matches!(families.get(&(output, input)), Some(RowFamily::Wmma))
     }
 
-    pub(crate) fn pad_biased_input(&self, input: usize) -> bool {
-        self.row_invariant_pitched.is_some() && (input * size_of::<bf16>()).is_multiple_of(4096)
+    fn pad_biased_eligible(has_pitched: bool, input: usize, family: Option<RowFamily>) -> bool {
+        has_pitched
+            && (input * size_of::<bf16>()).is_multiple_of(4096)
+            && matches!(family, Some(RowFamily::Wmma))
+    }
+
+    pub(crate) fn bind_biased_invariant_family(
+        &self,
+        canonical_rows: usize,
+        output: usize,
+        input: usize,
+        mode: LinearBiasMode,
+    ) -> Result<()> {
+        self.stream
+            .require_eager("invariant linear family binding")?;
+        self.stream.context().bind_to_thread()?;
+        checked_dims(canonical_rows, output, input)?;
+        let _ = self.qualify_invariant_family(canonical_rows, [output, input], Some(mode))?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_invariant_library_for_test(
+        &self,
+        canonical_rows: usize,
+        output: usize,
+        input: usize,
+        mode: LinearBiasMode,
+    ) {
+        self.invariant_families.borrow_mut().insert(
+            (canonical_rows, output, input, Some(mode)),
+            RowFamily::Library {
+                algorithm: Algorithm::default(),
+                index: 0,
+            },
+        );
+    }
+
+    pub(crate) fn pad_biased_input(
+        &self,
+        canonical_rows: usize,
+        output: usize,
+        input: usize,
+    ) -> bool {
+        let families = self.invariant_families.borrow();
+        let key = (
+            canonical_rows,
+            output,
+            input,
+            Some(LinearBiasMode::BeforeOutputRound),
+        );
+        Self::pad_biased_eligible(
+            self.row_invariant_pitched.is_some(),
+            input,
+            families.get(&key).copied(),
+        )
     }
 
     pub(crate) fn bf16_row_family(&self) -> bool {
@@ -2779,7 +2831,7 @@ impl Blas {
         if self.row_families.borrow().contains_key(&key) {
             return Ok(());
         }
-        let family = self.qualify_row_family(shape, None, false, lower_wave, &[0.0, 1.0])?;
+        let family = self.qualify_row_family(shape, false, false, lower_wave, &[0.0, 1.0])?;
         self.row_families.borrow_mut().insert(key, family);
         Ok(())
     }
@@ -2791,7 +2843,7 @@ impl Blas {
             !self.row_families.borrow().contains_key(&key),
             "row family already bound {key:?}"
         );
-        let family = self.qualify_row_family(shape, None, false, false, &[0.0, 1.0])?;
+        let family = self.qualify_row_family(shape, false, false, false, &[0.0, 1.0])?;
         self.row_families.borrow_mut().insert(key, family);
         Ok(())
     }
