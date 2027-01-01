@@ -78,13 +78,13 @@ const EXPERT_SM80_STATIC_SHARED: usize = 512;
 fn split_experts_arch(arch: &crate::backend::setup::DeviceArchitecture) -> bool {
     matches!(
         arch,
-        crate::backend::setup::DeviceArchitecture::Cuda(86 | 89 | 90)
+        crate::backend::setup::DeviceArchitecture::Cuda(80 | 86 | 89 | 90)
     )
 }
 
 /// Sub-batch row cap (before pass `budget` clamp) derived once at setup from `DeviceInfo`:
 /// fits half of L2 while filling one `down_prob` wave (`sms * 64` rows). `None` on architectures
-/// that run `moe_head_expert_ffn_t32` (sm75/sm80/sm120/sm121/ROCm).
+/// that run `moe_head_expert_ffn_t32` (sm75/sm120/sm121/ROCm).
 fn expert_sub_cap(info: &crate::backend::gpu::DeviceInfo, expert_ffn: usize) -> Option<usize> {
     split_experts_arch(&info.arch).then(|| expert_sub_rows(info.l2_bytes, info.sms, expert_ffn))
 }
