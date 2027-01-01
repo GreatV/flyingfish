@@ -1303,7 +1303,10 @@ impl VideoSession {
         )?;
         let (text_plan, text_workers, decode_plan, work, deferred_supply_scratch) =
             later.context("resident video placement was not bound")?;
-        let conditioner = Conditioner::with_plan(
+        if let Some(tier) = &mut transform.dit.tier {
+            tier.ready()?;
+        }
+        let mut conditioner = Conditioner::with_plan(
             (&device, &mut budget),
             &text_spec,
             (TEXT_ENCODER_LAYER, count, transient),
@@ -1312,7 +1315,7 @@ impl VideoSession {
                 &text_manifest,
                 device.info.arch.fp16_stored_half(),
             ),
-            (Placement::Derived, Some((text_plan, text_workers))),
+            (Placement::Derived, Some((text_plan, text_workers, true))),
             (request_count, 1, None),
             (ring_workers, false),
         )?;
@@ -1341,6 +1344,9 @@ impl VideoSession {
             device.ctx.new_event(untimed)?,
             device.ctx.new_event(untimed)?,
         ];
+        if let Some(tier) = &mut conditioner.tier {
+            tier.ready()?;
+        }
         device.finish_upload()?;
         let (free, _, _) = device.pool_memory()?;
         let required_device = budget

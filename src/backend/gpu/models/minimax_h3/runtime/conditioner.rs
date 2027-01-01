@@ -352,7 +352,7 @@ impl Conditioner {
         mut base: Source<'_>,
         (placement, plan): (
             Placement,
-            Option<(crate::generate::prefill::DensePlacement, usize)>,
+            Option<(crate::generate::prefill::DensePlacement, usize, bool)>,
         ),
         (requests, width, shared): (
             usize,
@@ -390,7 +390,7 @@ impl Conditioner {
         let owned = layers * 2 * (2 * hidden + 2 * head_dim);
         let visits = crate::generate::prefill::placement_visits(1, requests)?;
         let one_shot = plan.is_none() && requests == 1;
-        let mut tier = if let Some((plan, workers)) = plan {
+        let mut tier = if let Some((plan, workers, deferred_host)) = plan {
             bind_layers(
                 StageLayers {
                     component: "conditioner",
@@ -400,7 +400,7 @@ impl Conditioner {
                     workers,
                     upload_slot: false,
                     in_place: true,
-                    deferred_host: false,
+                    deferred_host,
                 },
                 (d, budget),
                 &mut base,
