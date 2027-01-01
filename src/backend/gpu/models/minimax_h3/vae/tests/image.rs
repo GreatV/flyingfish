@@ -2230,6 +2230,125 @@ fn vae_residual_rms_fusion_matches_parent_gpu() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "rocm")]
+#[test]
+#[ignore = "HIP GPU; FF_MODEL, video decoder full, split and tail groups"]
+fn video_decoder_group_invariance_gpu() -> Result<()> {
+    use crate::backend::gpu::models::minimax_h3::Placement;
+
+    crate::test_support::gpu_window("GPU window required")?;
+    let model = path("FF_MODEL")?;
+    let spec = VaeSpec::read(&model)?;
+    let component = model.join("vae");
+    let manifest = MappedCheckpoint::open_component(&component, "diffusion_pytorch_model")?
+        .minimax_h3_vae_manifest(&spec)?;
+    let tiles = VaeTiles::released(&spec, 768, 1344)?;
+    let shape = (
+        spec.chunk_latents() + spec.overlap_latents(),
+        tiles.height / spec.spatial_ratio,
+        tiles.width / spec.spatial_ratio,
+    );
+    let d = Device::new(0)?;
+    let s = &d.stream;
+    let cap = VideoDecoder::work_batch_cap(&d, &spec, shape, tiles.count())?;
+    ensure!(
+        cap == 28 && cap == tiles.count(),
+        "RUNNER_FAIL expected 28 tiles"
+    );
+    let future = TileWork::batch_bytes(&spec, shape, cap, cap)? + decode_bytes(&spec, &tiles)?;
+    let mut budget = H3Budget::sample(&d)?;
+    let decoder = VideoDecoder::new(
+        &d,
+        &spec,
+        &component,
+        &manifest,
+        (future, Placement::Derived),
+        None,
+        &mut budget,
+    )?;
+    let mut reference = BTreeMap::new();
+    let mut defects = 0;
+    for batch in [cap, cap / 2, cap / 3] {
+        let mut blas = Blas::new(Arc::clone(s))?;
+        let mut work = TileWork::new(s, &spec, shape, (batch, cap))?;
+        if batch == cap {
+            decoder.bind(&mut blas, &work)?;
+        } else {
+            decoder.bind_groups(&mut blas, &work, cap)?;
+        }
+        let pixels = work.pixels();
+        let mut raw = s.alloc_zeros::<bf16>(batch * pixels)?;
+        let words = work.patches * spec.latent_channels;
+        for active in [batch, cap % batch].into_iter().filter(|&n| n != 0) {
+            let mut input: Vec<_> = (0..active * words)
+                .map(|i| bf16::from_f32((((i * 73 + 17) % 65521) as f32 - 32760.0) / 8192.0))
+                .collect();
+            // Tile 14 starts at row 25,158 in the full group and row 0 in the second half.
+            let positions = [0, active - 1, active / 2];
+            let selected = &positions[..active.min(3)];
+            for &tile in &selected[1..] {
+                input.copy_within(..words, tile * words);
+            }
+            s.memcpy_htod(&input, &mut work.latent)?;
+            s.memset_zeros(&mut raw.slice_mut(..active * pixels))?;
+            let mut compare = |role: &str, tile: usize, values: Vec<f32>| -> Result<()> {
+                ensure!(
+                    values.iter().all(|v| v.is_finite()) && values.iter().any(|&v| v != 0.0),
+                    "RUNNER_FAIL invalid {role} at {batch}/{active}/{tile}"
+                );
+                let bits: Vec<_> = values.into_iter().map(f32::to_bits).collect();
+                if batch == cap && tile == 0 {
+                    ensure!(reference.insert(role.to_owned(), bits).is_none());
+                } else {
+                    let expected = reference.get(role).context("missing full-group tap")?;
+                    ensure!(expected.len() == bits.len(), "RUNNER_FAIL {role} shape");
+                    let diffs = bits.iter().zip(expected).filter(|(a, b)| a != b).count();
+                    println!(
+                        "VIDEO_GROUP batch={batch} active={active} tile={tile} role={role} diffs={diffs}"
+                    );
+                    defects += usize::from(diffs != 0);
+                }
+                Ok(())
+            };
+            decoder.project_tiles(
+                (s, &blas),
+                &mut work,
+                active,
+                (&raw, 0),
+                |role, (data, offset, rows, width)| {
+                    for &tile in selected {
+                        let first = offset + tile * rows * width;
+                        let range = first..first + rows * width;
+                        let values = match data {
+                            DecoderRows::Bf16(x) => s
+                                .clone_dtoh(&x.slice(range))?
+                                .into_iter()
+                                .map(bf16::to_f32)
+                                .collect(),
+                            DecoderRows::F32(x) => s.clone_dtoh(&x.slice(range))?,
+                        };
+                        compare(role, tile, values)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            for &tile in selected {
+                let output = s.clone_dtoh(&raw.slice(tile * pixels..(tile + 1) * pixels))?;
+                if tile == 0 && active > 2 {
+                    let other = s.clone_dtoh(&raw.slice(pixels..2 * pixels))?;
+                    ensure!(other != output, "RUNNER_FAIL neighboring tile control");
+                }
+                compare("raw", tile, output.into_iter().map(bf16::to_f32).collect())?;
+            }
+        }
+    }
+    ensure!(
+        defects == 0,
+        "DEFECT video decoder group mismatches {defects}"
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "GPU; FF_MODEL, Derived vs Streamed full video decoder block parity over one and two visits"]
 fn video_decoder_streamed_matches_derived_gpu() -> Result<()> {
