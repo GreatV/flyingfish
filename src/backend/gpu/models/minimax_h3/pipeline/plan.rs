@@ -161,7 +161,7 @@ pub(super) fn separate_updates(
         _ if spec.int8_convrot.is_some() || !dense => Some("int8"),
         _ if rank == 0 => Some("no_lora"),
         _ if lowp => Some("low_precision_attention"),
-        Cuda(89)
+        Cuda(80 | 86 | 89)
             if spec.head_dim == 128
                 && spec.rope_freq_dim > 0
                 && spec.rope_freq_dim <= spec.head_dim / 6
@@ -171,7 +171,7 @@ pub(super) fn separate_updates(
         {
             None
         }
-        Cuda(89) => Some("unsupported_shape"),
+        Cuda(80 | 86 | 89) => Some("unsupported_shape"),
         _ => Some("unqualified_arch"),
     }
 }
@@ -267,13 +267,14 @@ pub(super) fn prepare_transformer(
         gguf.is_some(),
         low_precision_attention,
     );
-    let (path, reason) = if let Some(reason) = reason {
-        ("separate", reason)
+    let path = if reason.is_some() {
+        "separate"
     } else {
         dit.work.bind_fused_updates(device)?;
-        ("fused", "sm89_bf16")
+        "fused"
     };
     if crate::backend::diagnostics_enabled() {
+        let reason = reason.map_or_else(|| format!("sm{}_bf16", device.info.arch), str::to_owned);
         eprintln!(
             "{}",
             serde_json::json!({"h3_lora_plan":{"path":path,"reason":reason}})

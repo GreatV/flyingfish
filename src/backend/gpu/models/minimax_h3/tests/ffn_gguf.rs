@@ -256,7 +256,7 @@ fn lora_update_matches_eager_rounds() -> Result<()> {
     #[cfg(feature = "cuda")]
     if matches!(
         device.info.arch,
-        crate::backend::setup::DeviceArchitecture::Cuda(86 | 89)
+        crate::backend::setup::DeviceArchitecture::Cuda(80 | 86 | 89)
     ) {
         verify_fused_lora(&device, &kernels)?;
     }
