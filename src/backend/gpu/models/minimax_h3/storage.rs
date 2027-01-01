@@ -280,6 +280,7 @@ impl AdalnTable {
     /// `(timestep, tag)` slices. HyperFlow's embedding is SiLU of `mix_temb` on the two f32
     /// time embedders, rounded to BF16. When the Lt operand is FP16, the upload stores that
     /// encoding. A dropped block's modulation rows stay zero.
+    #[cfg(test)]
     pub(crate) fn build(
         d: &Device,
         blas: &mut Blas,

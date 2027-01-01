@@ -956,6 +956,7 @@ impl ImageSession {
             _ => anyhow::bail!("resident image encoder handle mismatch"),
         };
         let encoder_remaining = budget.device_remaining;
+        let mut adaln_budget = budget.clone();
         let (table_bytes, table_scratch) = AdalnTable::image_bytes(&spec, &adaln)?;
         budget.charge_device("adaln_table", table_bytes)?;
         budget.require_device(
@@ -1286,6 +1287,7 @@ impl ImageSession {
                     encode,
                     temporary,
                     deferred_supply_scratch,
+                    setup_host_bytes,
                 ));
                 Ok((dit, stage_workers[1], ffn, facts))
             },
@@ -1299,6 +1301,7 @@ impl ImageSession {
             encode,
             temporary,
             deferred_supply_scratch,
+            setup_host_bytes,
         ) = later.context("resident image placement was not bound")?;
         let vision = if shape.reference.is_some() {
             let mut catalog =
@@ -1337,8 +1340,16 @@ impl ImageSession {
                 Ok((setup, blas, bytes, weights))
             })
             .transpose()?;
-        let table =
-            AdalnTable::build(&d, &mut sample_blas, &transformer, &manifest, &spec, &adaln)?;
+        adaln_budget.charge_host("resident_setup", setup_host_bytes)?;
+        let table = AdalnTable::build_with_budget(
+            &d,
+            &mut sample_blas,
+            &transformer,
+            &manifest,
+            &spec,
+            &adaln,
+            Some(&adaln_budget),
+        )?;
         ensure!(
             table.device_bytes() == table_bytes,
             "AdaLN table allocated {} bytes, admitted {table_bytes}",
