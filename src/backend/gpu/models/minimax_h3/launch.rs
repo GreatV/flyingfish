@@ -246,6 +246,7 @@ pub(crate) struct BlockWork {
     rank: usize,
     pub(super) chunk: usize,
     fixed_lora: bool,
+    fused_updates: Option<[CudaFunction; 2]>,
     pub(super) product: [[ProductKernel; 2]; FF_OUT + 1],
     rotate: [Option<RotatePlan>; FF_OUT + 1],
     rotate_fused_down: Option<RotatePlan>,
@@ -374,6 +375,15 @@ impl BlockWork {
         width: usize,
     ) -> Result<Tensor<bf16, 2>> {
         rows_view(&self.attention_kv, s, offset, rows, width, width)
+    }
+
+    pub(super) fn bind_fused_updates(&mut self, d: &Device) -> Result<()> {
+        let module = cubin::module(&d.ctx, "gemm_skinny")?;
+        self.fused_updates = Some([
+            module.load_function("rounded_update_rms_rotary_qkv")?,
+            module.load_function("rounded_update_silu_mul")?,
+        ]);
+        Ok(())
     }
 
     pub(super) fn plan_rotation(&mut self, device: &Device, spec: &H3Spec) -> Result<()> {
@@ -1004,6 +1014,7 @@ impl BlockWork {
             #[cfg(test)]
             normed_probe: Vec::new(),
             fixed_lora: false,
+            fused_updates: None,
             product: [[ProductKernel::NFast; 2]; FF_OUT + 1],
             rotate: [None; FF_OUT + 1],
             rotate_fused_down: None,
@@ -1098,6 +1109,7 @@ fn lora_pair(
     work: &mut CudaSlice<bf16>,
     y: Tensor<bf16, 2>,
     fixed: bool,
+    gate: Option<(&CudaFunction, Tensor<bf16, 2>)>,
 ) -> Result<()> {
     let input = x.shape[1] as usize;
     let output = y.shape[1] as usize;
@@ -1117,8 +1129,32 @@ fn lora_pair(
         )?;
     }
     let bw = matrix(b, c.s, output, rank)?;
-    c.kernels
-        .lora_update(c.s, bw, ay.0, &mut TensorMut(y), c.lora_scale)
+    if let Some((kernel, gated)) = gate {
+        let cfg = BlockKernels::update_grid(true, bw, ay.0, &TensorMut(y), c.lora_scale)?;
+        ensure!(
+            gated.shape[0] >= y.shape[0]
+                && gated.shape[1] == y.shape[1] / 2
+                && gated.stride == [u64::from(gated.shape[1]), 1],
+            "LoRA gate shape"
+        );
+        crate::backend::gpu::contracts::no_overlap(&y, &gated, "base", "gate")?;
+        unsafe {
+            c.s.launch_builder(kernel)
+                .arg(&bw.ptr)
+                .arg(&ay.0.ptr)
+                .arg(&y.ptr)
+                .arg(&y.shape[0])
+                .arg(&i32::try_from(output)?)
+                .arg(&i32::try_from(rank)?)
+                .arg(&c.lora_scale)
+                .arg(&gated.ptr)
+                .launch(cfg)?;
+        }
+        Ok(())
+    } else {
+        c.kernels
+            .lora_update(c.s, bw, ay.0, &mut TensorMut(y), c.lora_scale)
+    }
 }
 
 pub(super) fn stored_ptrs(s: &Arc<CudaStream>, work: &BlockWork) -> Option<StoredPtrs> {
@@ -1922,9 +1958,23 @@ pub(super) fn block_forward_tail<const LORA: bool>(
     } else {
         hidden_norm(&w.norm1, 0, 1)?;
     }
-    if !apply_shared_qkv(c, w, work, scratch)? {
+    let q_base = if work.fused_updates.is_some() {
+        ensure!(
+            LORA && modulation.is_some() && work.lowp.is_none() && work.rank == r,
+            "fused LoRA block mismatch"
+        );
+        work.q_offset()
+    } else {
+        work.q_raw_offset()
+    };
+    if apply_shared_qkv(c, w, work, scratch)? {
+        ensure!(
+            work.fused_updates.is_none(),
+            "shared INT8 QKV cannot feed fused LoRA"
+        );
+    } else {
         for (index, out) in [
-            (Q, work.attn_rows_view(s, work.q_raw_offset(), rows, width)?),
+            (Q, work.attn_rows_view(s, q_base, rows, width)?),
             (K, work.attn_rows_view(s, work.k_raw_offset(), rows, width)?),
             (V, rows_view(&work.v_raw, s, 0, rows, width, width)?),
         ] {
@@ -1938,11 +1988,9 @@ pub(super) fn block_forward_tail<const LORA: bool>(
             rows_view(&work.normed, s, 0, rows, h, h)?,
             &mut TensorMut(rows_view(&work.lora, s, 0, rows, 3 * r, 3 * r)?),
         )?;
+        let mut weights = [0; 3];
         for (i, (b, out)) in [
-            (
-                &w.q_b,
-                work.attn_rows_view(s, work.q_raw_offset(), rows, width)?,
-            ),
+            (&w.q_b, work.attn_rows_view(s, q_base, rows, width)?),
             (
                 &w.k_b,
                 work.attn_rows_view(s, work.k_raw_offset(), rows, width)?,
@@ -1952,13 +2000,44 @@ pub(super) fn block_forward_tail<const LORA: bool>(
         .into_iter()
         .enumerate()
         {
-            kernels.lora_update(
-                s,
-                matrix(b, s, width, r)?,
-                rows_view(&work.lora, s, i * r, rows, r, 3 * r)?,
-                &mut TensorMut(out),
-                lora_scale,
-            )?;
+            let b = matrix(b, s, width, r)?;
+            let x = rows_view(&work.lora, s, i * r, rows, r, 3 * r)?;
+            if work.fused_updates.is_some() {
+                BlockKernels::update_grid(true, b, x, &TensorMut(out), lora_scale)?;
+                weights[i] = b.ptr;
+            } else {
+                kernels.lora_update(s, b, x, &mut TensorMut(out), lora_scale)?;
+            }
+        }
+        if let Some([qkv, _]) = &work.fused_updates {
+            let heads = u32::try_from(spec.heads)?;
+            let cfg = LaunchConfig {
+                grid_dim: (heads, u32::try_from(rows.div_ceil(64))?, 3),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            unsafe {
+                s.launch_builder(qkv)
+                    .arg(&weights[0])
+                    .arg(&weights[1])
+                    .arg(&weights[2])
+                    .arg(&pointer(&work.lora, s))
+                    .arg(&work.attn_ptr(s, q_base))
+                    .arg(&work.attn_ptr(s, work.k_raw_offset()))
+                    .arg(&pointer(&work.v_raw, s))
+                    .arg(&work.attn_ptr(s, work.k_offset()))
+                    .arg(&work.attn_ptr(s, work.q_raw_offset()))
+                    .arg(&w.norm_q.tensor.ptr)
+                    .arg(&w.norm_k.tensor.ptr)
+                    .arg(&rotary_table)
+                    .arg(&rows_i)
+                    .arg(&i32::try_from(width)?)
+                    .arg(&i32::try_from(r)?)
+                    .arg(&lora_scale)
+                    .arg(&i32::try_from(rotary_width)?)
+                    .arg(&spec.qk_norm_eps)
+                    .launch(cfg)?;
+            }
         }
     }
     let head_rows = rows * spec.heads;
@@ -1977,61 +2056,63 @@ pub(super) fn block_forward_tail<const LORA: bool>(
             (i32::try_from(rotary_width)?, rotary_table),
         )?;
     } else {
-        ensure!(
-            spec.head_dim > 0 && spec.head_dim <= 256 && spec.head_dim.is_multiple_of(8),
-            "H3 query head_dim {} is not a multiple of 8 within 256",
-            spec.head_dim
-        );
-        // `rmsnorm_rotary_q_rows` and `_kv_rows`: two passes of 32 / L items a warp, L = head_dim / 8 rounded up to a power of 2.
-        let q_items = 2 * (32 / (spec.head_dim / 8).next_power_of_two());
-        let q_cfg = LaunchConfig {
-            grid_dim: (
-                u32::try_from(head_rows.div_ceil(QK_ROPE_WARPS * q_items))?,
-                1,
-                1,
-            ),
-            ..qk_rope_cfg
-        };
-        let q_raw_ptr = work.attn_ptr(s, work.q_raw_offset());
-        let k_raw_ptr = work.attn_ptr(s, work.k_raw_offset());
-        let q_ptr = work.attn_ptr(s, work.q_offset());
-        let k_ptr = work.attn_ptr(s, work.k_offset());
-        kernels.prepare_fp16_store(s, &kernels.norm_module, "norm")?;
-        unsafe {
-            s.launch_builder(&kernels.rotary_q)
-                .arg(&q_raw_ptr)
-                .arg(&w.norm_q.tensor.ptr)
-                .arg(&q_ptr)
-                .arg(&rotary_table)
-                .arg(&0i32)
-                .arg(&rows_i)
-                .arg(&i32::try_from(spec.heads)?)
-                .arg(&i32::try_from(spec.head_dim)?)
-                .arg(&i32::try_from(rotary_width)?)
-                .arg(&rows_i)
-                .arg(&spec.qk_norm_eps)
-                .launch(q_cfg)?;
+        if work.fused_updates.is_none() {
+            ensure!(
+                spec.head_dim > 0 && spec.head_dim <= 256 && spec.head_dim.is_multiple_of(8),
+                "H3 query head_dim {} is not a multiple of 8 within 256",
+                spec.head_dim
+            );
+            // `rmsnorm_rotary_q_rows` and `_kv_rows`: two passes of 32 / L items a warp, L = head_dim / 8 rounded up to a power of 2.
+            let q_items = 2 * (32 / (spec.head_dim / 8).next_power_of_two());
+            let q_cfg = LaunchConfig {
+                grid_dim: (
+                    u32::try_from(head_rows.div_ceil(QK_ROPE_WARPS * q_items))?,
+                    1,
+                    1,
+                ),
+                ..qk_rope_cfg
+            };
+            let q_raw_ptr = work.attn_ptr(s, work.q_raw_offset());
+            let k_raw_ptr = work.attn_ptr(s, work.k_raw_offset());
+            let q_ptr = work.attn_ptr(s, work.q_offset());
+            let k_ptr = work.attn_ptr(s, work.k_offset());
+            kernels.prepare_fp16_store(s, &kernels.norm_module, "norm")?;
+            unsafe {
+                s.launch_builder(&kernels.rotary_q)
+                    .arg(&q_raw_ptr)
+                    .arg(&w.norm_q.tensor.ptr)
+                    .arg(&q_ptr)
+                    .arg(&rotary_table)
+                    .arg(&0i32)
+                    .arg(&rows_i)
+                    .arg(&i32::try_from(spec.heads)?)
+                    .arg(&i32::try_from(spec.head_dim)?)
+                    .arg(&i32::try_from(rotary_width)?)
+                    .arg(&rows_i)
+                    .arg(&spec.qk_norm_eps)
+                    .launch(q_cfg)?;
+            }
+            kernels.finish_fp16_store(s, &kernels.norm_module, "q")?;
+            kernels.prepare_fp16_store(s, &kernels.norm_module, "norm")?;
+            unsafe {
+                s.launch_builder(&kernels.rotary_kv)
+                    .arg(&k_raw_ptr)
+                    .arg(&w.norm_k.tensor.ptr)
+                    .arg(&pointer(&work.v_raw, s))
+                    .arg(&k_ptr)
+                    .arg(&q_raw_ptr)
+                    .arg(&rotary_table)
+                    .arg(&0i32)
+                    .arg(&rows_i)
+                    .arg(&i32::try_from(spec.heads)?)
+                    .arg(&i32::try_from(spec.head_dim)?)
+                    .arg(&i32::try_from(rotary_width)?)
+                    .arg(&rows_i)
+                    .arg(&spec.qk_norm_eps)
+                    .launch(q_cfg)?;
+            }
+            kernels.finish_fp16_store(s, &kernels.norm_module, "k")?;
         }
-        kernels.finish_fp16_store(s, &kernels.norm_module, "q")?;
-        kernels.prepare_fp16_store(s, &kernels.norm_module, "norm")?;
-        unsafe {
-            s.launch_builder(&kernels.rotary_kv)
-                .arg(&k_raw_ptr)
-                .arg(&w.norm_k.tensor.ptr)
-                .arg(&pointer(&work.v_raw, s))
-                .arg(&k_ptr)
-                .arg(&q_raw_ptr)
-                .arg(&rotary_table)
-                .arg(&0i32)
-                .arg(&rows_i)
-                .arg(&i32::try_from(spec.heads)?)
-                .arg(&i32::try_from(spec.head_dim)?)
-                .arg(&i32::try_from(rotary_width)?)
-                .arg(&rows_i)
-                .arg(&spec.qk_norm_eps)
-                .launch(q_cfg)?;
-        }
-        kernels.finish_fp16_store(s, &kernels.norm_module, "k")?;
         #[cfg(test)]
         dump_lowp_qkv(s, work, spec.heads, modulation.is_some())?;
         let flash_offsets = [work.q_offset(), work.k_offset(), work.q_raw_offset(), 0];
@@ -2082,6 +2163,7 @@ pub(super) fn block_forward_tail<const LORA: bool>(
             &mut work.lora,
             rows_view(&work.normed, s, 0, rows, h, h)?,
             false,
+            None,
         )?;
     }
     let fuse_norm = |gate_chunk: usize, tail: NormTail| -> Result<()> {
@@ -2214,6 +2296,9 @@ pub(super) fn ffn_forward<const SHIFT_INPUT: bool, const LORA: bool>(
                 &mut work.lora,
                 work.hidden.prefix_rows(u32::try_from(n)?)?,
                 work.fixed_lora,
+                work.fused_updates
+                    .as_ref()
+                    .map(|[_, gate]| (gate, work.gated)),
             )?;
         }
         let output = rows_view(&work.normed, s, start * h, n, h, h)?;
@@ -2251,26 +2336,28 @@ pub(super) fn ffn_forward<const SHIFT_INPUT: bool, const LORA: bool>(
             continue;
         }
         let cfg = ops::silu_mul_grid(n, f, hidden, gated)?;
-        c.kernels
-            .prepare_fp16_store(s, &c.kernels.act_module, "act")?;
-        let swiglu = &c.kernels.swiglu;
-        #[cfg(feature = "rocm")]
-        let swiglu = if work.gated.stride[0] == f as u64 {
-            swiglu
-        } else {
-            &c.kernels.swiglu_padded
-        };
-        unsafe {
-            s.launch_builder(swiglu)
-                .arg(&hidden)
-                .arg(&gated)
-                .arg(&i32::try_from(n)?)
-                .arg(&i32::try_from(f)?)
-                .arg(&3i32)
-                .launch(cfg)?;
+        if !LORA || work.fused_updates.is_none() {
+            c.kernels
+                .prepare_fp16_store(s, &c.kernels.act_module, "act")?;
+            let swiglu = &c.kernels.swiglu;
+            #[cfg(feature = "rocm")]
+            let swiglu = if work.gated.stride[0] == f as u64 {
+                swiglu
+            } else {
+                &c.kernels.swiglu_padded
+            };
+            unsafe {
+                s.launch_builder(swiglu)
+                    .arg(&hidden)
+                    .arg(&gated)
+                    .arg(&i32::try_from(n)?)
+                    .arg(&i32::try_from(f)?)
+                    .arg(&3i32)
+                    .launch(cfg)?;
+            }
+            c.kernels
+                .finish_fp16_store(s, &c.kernels.act_module, "ffn")?;
         }
-        c.kernels
-            .finish_fp16_store(s, &c.kernels.act_module, "ffn")?;
         base(FF_OUT, work.gated.prefix_rows(u32::try_from(n)?)?, output)?;
         if LORA {
             lora_pair(
@@ -2280,6 +2367,7 @@ pub(super) fn ffn_forward<const SHIFT_INPUT: bool, const LORA: bool>(
                 &mut work.lora,
                 rows_view(&work.normed, s, start * h, n, h, h)?,
                 work.fixed_lora,
+                None,
             )?;
         }
     }
@@ -2516,21 +2604,19 @@ pub(super) fn check_fp16_fault_words(stage: &str, faults: &[(&str, [u8; 4])]) ->
 
 impl BlockKernels {
     /// Y = R(Y + R(scale * R(X Wᵀ))), with R the runtime storage rounding.
-    pub(super) fn lora_update(
-        &self,
-        s: &Arc<CudaStream>,
+    fn update_grid(
+        tiled: bool,
         w: Tensor<bf16, 2>,
         x: Tensor<bf16, 2>,
-        y: &mut TensorMut<bf16, 2>,
+        y: &TensorMut<bf16, 2>,
         scale: f32,
-    ) -> Result<()> {
+    ) -> Result<LaunchConfig> {
         use crate::backend::gpu::contracts::no_overlap;
         w.validate()?;
         x.validate()?;
         y.0.validate()?;
         let [output, rank] = w.shape;
         let rows = x.shape[0];
-        let pitch = i32::try_from(x.stride[0])?;
         ensure!(
             w.stride == [u64::from(rank), 1]
                 && x.shape[1] == rank
@@ -2544,7 +2630,7 @@ impl BlockKernels {
                 && scale.is_finite(),
             "LoRA update requires W[out,rank], pitched X[rows,rank], dense paired Y[rows,out] and finite scale"
         );
-        if self.rounded_update_64x128 {
+        if tiled {
             ensure!(
                 rank >= 8
                     && rank.is_multiple_of(8)
@@ -2556,16 +2642,26 @@ impl BlockKernels {
         }
         no_overlap(&w, &y.0, "LoRA B", "base")?;
         no_overlap(&x, &y.0, "LoRA A output", "base")?;
-        let (tile_n, threads) = if self.rounded_update_64x128 {
-            (128, 256)
-        } else {
-            (64, 128)
-        };
-        let cfg = LaunchConfig {
+        let (tile_n, threads) = if tiled { (128, 256) } else { (64, 128) };
+        Ok(LaunchConfig {
             grid_dim: (output.div_ceil(tile_n), rows.div_ceil(64), 1),
             block_dim: (threads, 1, 1),
             shared_mem_bytes: 0,
-        };
+        })
+    }
+
+    pub(super) fn lora_update(
+        &self,
+        s: &Arc<CudaStream>,
+        w: Tensor<bf16, 2>,
+        x: Tensor<bf16, 2>,
+        y: &mut TensorMut<bf16, 2>,
+        scale: f32,
+    ) -> Result<()> {
+        let cfg = Self::update_grid(self.rounded_update_64x128, w, x, y, scale)?;
+        let [output, rank] = w.shape;
+        let rows = x.shape[0];
+        let pitch = i32::try_from(x.stride[0])?;
         let output = i32::try_from(output)?;
         self.prepare_fp16_store(s, &self.gemm_module, "LoRA B")?;
         unsafe {

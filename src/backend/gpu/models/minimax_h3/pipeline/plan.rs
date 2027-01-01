@@ -147,6 +147,35 @@ pub(super) fn transformer_source(
     }
 }
 
+pub(super) fn separate_updates(
+    arch: &crate::backend::setup::DeviceArchitecture,
+    spec: &H3Spec,
+    rank: usize,
+    dense: bool,
+    gguf: bool,
+    lowp: bool,
+) -> Option<&'static str> {
+    use crate::backend::setup::DeviceArchitecture::Cuda;
+    match arch {
+        _ if gguf => Some("gguf"),
+        _ if spec.int8_convrot.is_some() || !dense => Some("int8"),
+        _ if rank == 0 => Some("no_lora"),
+        _ if lowp => Some("low_precision_attention"),
+        Cuda(89)
+            if spec.head_dim == 128
+                && spec.rope_freq_dim > 0
+                && spec.rope_freq_dim <= spec.head_dim / 6
+                && (6 * spec.rope_freq_dim).is_multiple_of(16)
+                && spec.ffn.is_multiple_of(64)
+                && rank.is_multiple_of(8) =>
+        {
+            None
+        }
+        Cuda(89) => Some("unsupported_shape"),
+        _ => Some("unqualified_arch"),
+    }
+}
+
 pub(super) fn prepare_transformer(
     (device, blas, budget): (&Device, &mut Blas, &mut H3Budget),
     (transformer, lora, gguf): (&Path, Option<&Path>, Option<&Path>),
@@ -218,7 +247,7 @@ pub(super) fn prepare_transformer(
     let lora = adapter
         .as_ref()
         .map(|(dir, manifest, _)| Source::new(dir, manifest, device.info.arch.fp16_stored_half()));
-    let dit = Dit::with_placement(
+    let mut dit = Dit::with_placement(
         (device, blas, budget),
         spec,
         (rank, layout, &table),
@@ -230,6 +259,26 @@ pub(super) fn prepare_transformer(
         ),
         choose,
     )?;
+    let reason = separate_updates(
+        &device.info.arch,
+        spec,
+        rank,
+        dit.dense_blocks(),
+        gguf.is_some(),
+        low_precision_attention,
+    );
+    let (path, reason) = if let Some(reason) = reason {
+        ("separate", reason)
+    } else {
+        dit.work.bind_fused_updates(device)?;
+        ("fused", "sm89_bf16")
+    };
+    if crate::backend::diagnostics_enabled() {
+        eprintln!(
+            "{}",
+            serde_json::json!({"h3_lora_plan":{"path":path,"reason":reason}})
+        );
+    }
     Ok(VideoTransformer {
         dit,
         table,

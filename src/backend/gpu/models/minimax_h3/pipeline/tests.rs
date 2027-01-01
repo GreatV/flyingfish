@@ -2764,3 +2764,35 @@ fn decoder_visit_cost_cache_hits_and_invalidates_on_schema_or_key_mismatch() -> 
     assert_eq!(stored["key"], serde_json::to_value(&rocm_key)?);
     Ok(())
 }
+
+#[test]
+fn fused_updates_require_dense_lora_and_in_head_rotary() -> Result<()> {
+    use crate::backend::setup::DeviceArchitecture::Cuda;
+    let mut spec = H3Spec::parse(&serde_json::from_str(include_str!(
+        "../../../../../../tests/data/minimax-h3-transformer-config.json"
+    ))?)?;
+    let route = |sm, spec: &H3Spec, rank, dense, gguf, lowp| {
+        plan::separate_updates(&Cuda(sm), spec, rank, dense, gguf, lowp)
+    };
+    assert_eq!(route(89, &spec, 128, true, false, false), None);
+    assert_eq!(
+        route(86, &spec, 128, true, false, false),
+        Some("unqualified_arch")
+    );
+    assert_eq!(route(89, &spec, 0, true, false, false), Some("no_lora"));
+    assert_eq!(route(89, &spec, 128, true, true, false), Some("gguf"));
+    assert_eq!(
+        route(89, &spec, 128, true, false, true),
+        Some("low_precision_attention")
+    );
+    assert_eq!(route(89, &spec, 128, false, false, false), Some("int8"));
+    spec.int8_convrot = Some((128, Default::default()));
+    assert_eq!(route(89, &spec, 128, true, false, false), Some("int8"));
+    spec.int8_convrot = None;
+    spec.rope_freq_dim = 24;
+    assert_eq!(
+        route(89, &spec, 128, true, false, false),
+        Some("unsupported_shape")
+    );
+    Ok(())
+}
