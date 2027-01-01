@@ -273,7 +273,9 @@ pub(super) fn video_weight_load<'a>(
         .context("video VAE weight pending overflow")?;
     let device_budget = budget.device_available_after("video_vae_weights", pending)?;
     let supply_workers = if mode != super::super::Placement::Derived && budget.unified_pool {
-        crate::backend::gpu::weights::disk_read::dense_supply_workers(dir, manifest, None)?.workers
+        crate::backend::gpu::weights::disk_read::ReadKind::Bounce
+            .calibrate(dir, manifest, None)?
+            .workers
     } else {
         0
     };

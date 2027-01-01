@@ -26,7 +26,7 @@ use crate::backend::gpu::ops::common::flat;
 #[cfg(all(test, feature = "cuda"))]
 use crate::backend::gpu::ops::linear::LinearBiasMode;
 #[cfg(test)]
-use crate::backend::gpu::weights::disk_read::dense_supply_workers;
+use crate::backend::gpu::weights::disk_read::ReadKind;
 #[cfg(test)]
 use crate::backend::gpu::weights::disk_read::plant_reader_calibration;
 #[cfg(test)]

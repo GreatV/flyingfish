@@ -5,13 +5,21 @@ use crate::generate::prefill::READER_COUNTS;
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
-pub(super) const DISK_READ_SCHEMA: u32 = 6;
-pub(super) const DISK_READ_ROUNDS: usize = 5;
+pub(super) const DISK_READ_SCHEMA: u32 = 8;
+pub(super) const DISK_READ_ROUNDS: usize = 6;
 
-/// The record key covers the binary, mounts, direct I/O alignment, windows and reader counts.
+/// How a caller reads a window: straight into the destination, or into a heap bounce buffer and a copy.
+#[derive(Clone, Copy, serde::Serialize)]
+pub(in crate::backend::gpu) enum ReadKind {
+    #[cfg(any(feature = "cuda", test))]
+    Direct,
+    Bounce,
+}
+
+/// The record key covers the binary, mounts, direct I/O alignment, windows, reader counts and read kind.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct DiskReadWorkers {
     pub(super) schema: u32,
@@ -32,7 +40,7 @@ pub(super) fn median_rate(values: &mut [f64]) -> f64 {
     }
 }
 
-/// Smallest candidate whose median rate across rounds reaches 90% of the best median rate.
+/// Smallest candidate whose median rate across rounds reaches 93% of the best median rate.
 pub(super) fn pick_disk_workers(rounds: &[[f64; 4]]) -> Result<(usize, [f64; 4])> {
     ensure!(!rounds.is_empty(), "disk read calibration holds no rounds");
     for round in rounds {
@@ -55,7 +63,7 @@ pub(super) fn pick_disk_workers(rounds: &[[f64; 4]]) -> Result<(usize, [f64; 4])
     );
     let picked = medians
         .iter()
-        .position(|rate| *rate >= 0.9 * best)
+        .position(|rate| *rate >= 0.93 * best)
         .context("disk read rates hold no candidate")?;
     Ok((READER_COUNTS[picked], medians))
 }
@@ -230,11 +238,12 @@ pub(super) fn directory_key(dir: &Path) -> Result<DirectoryKey> {
 pub(super) struct Probe {
     readers: Vec<SpanReader>,
     windows: Vec<(usize, u64, usize)>,
+    kind: ReadKind,
     pub(super) key: String,
 }
 
 impl Probe {
-    pub(super) fn open(files: impl IntoIterator<Item = std::path::PathBuf>) -> Result<Self> {
+    pub(super) fn open(files: impl IntoIterator<Item = PathBuf>, kind: ReadKind) -> Result<Self> {
         use std::os::unix::fs::MetadataExt;
         const WINDOW: u64 = 32 << 20;
         let count = READER_COUNTS[READER_COUNTS.len() - 1];
@@ -261,10 +270,12 @@ impl Probe {
             crate::backend::gpu::calibrate::binary_key()?,
             &disks,
             &windows,
+            kind,
         )?;
         Ok(Self {
             readers,
             windows,
+            kind,
             key,
         })
     }
@@ -273,9 +284,10 @@ impl Probe {
         binary: &str,
         disks: &[(u64, String, u64)],
         windows: &[(usize, u64, usize)],
+        kind: ReadKind,
     ) -> Result<String> {
         Ok(crate::generate::prefix_state::sha256(&serde_json::to_vec(
-            &(binary, disks, windows, READER_COUNTS),
+            &(binary, disks, windows, READER_COUNTS, kind),
         )?))
     }
 
@@ -303,6 +315,7 @@ impl ReaderCalibrations {
         dir: &Path,
         manifest: &TensorManifest,
         runtime: Option<&Path>,
+        kind: ReadKind,
     ) -> Result<ReaderCalibration> {
         let shards = manifest
             .entries
@@ -310,7 +323,7 @@ impl ReaderCalibrations {
             .filter(|e| e.load)
             .map(|e| &e.shard)
             .collect::<BTreeSet<_>>();
-        let probe = Probe::open(shards.into_iter().map(|shard| dir.join(shard)))?;
+        let probe = Probe::open(shards.into_iter().map(|shard| dir.join(shard)), kind)?;
         if let Some(&calibration) = self.probes.get(&probe.key) {
             return Ok(calibration);
         }
@@ -323,16 +336,43 @@ impl ReaderCalibrations {
 pub(super) static CALIBRATIONS: std::sync::Mutex<ReaderCalibrations> =
     std::sync::Mutex::new(ReaderCalibrations::new());
 
-/// The lock spans lookup, measurement and insertion for each probe key.
-pub(in crate::backend::gpu) fn dense_supply_workers(
-    dir: &Path,
-    manifest: &TensorManifest,
-    runtime: Option<&Path>,
-) -> Result<ReaderCalibration> {
-    CALIBRATIONS
-        .lock()
-        .expect("reader calibrations")
-        .get(dir, manifest, runtime)
+impl ReadKind {
+    pub(super) fn reader_buffers(
+        self,
+        readers: &[SpanReader],
+        samples: &[(usize, u64, usize)],
+    ) -> Result<Vec<Option<AlignedBytes>>> {
+        let count = READER_COUNTS[READER_COUNTS.len() - 1];
+        let mut buffers: Vec<_> = (0..count).map(|_| None).collect();
+        #[cfg(any(feature = "cuda", test))]
+        if let Self::Direct = self {
+            return Ok(buffers);
+        }
+        let alignment = readers.iter().map(|r| r.alignment).max();
+        let align = usize::try_from(alignment.context("no readers")?)?;
+        let width = samples.iter().map(|s| s.2).max().context("no samples")?;
+        for slot in &mut buffers {
+            let mut buf = AlignedBytes::new(width.next_multiple_of(align), align)?;
+            for page in buf.as_mut().chunks_mut(4096) {
+                page[0] = 1;
+            }
+            *slot = Some(buf);
+        }
+        Ok(buffers)
+    }
+
+    /// The lock spans lookup, measurement and insertion for each probe key.
+    pub(in crate::backend::gpu) fn calibrate(
+        self,
+        dir: &Path,
+        manifest: &TensorManifest,
+        runtime: Option<&Path>,
+    ) -> Result<ReaderCalibration> {
+        CALIBRATIONS
+            .lock()
+            .expect("reader calibrations")
+            .get(dir, manifest, runtime, self)
+    }
 }
 
 fn disk_reader_calibration(runtime: Option<&Path>, probe: &Probe) -> Result<ReaderCalibration> {
@@ -369,7 +409,7 @@ fn disk_reader_calibration(runtime: Option<&Path>, probe: &Probe) -> Result<Read
             eprintln!(
                 "{}",
                 serde_json::json!({"disk_read_calibration": {
-                    "key": probe.key,
+                    "key": probe.key, "read_kind": probe.kind,
                     "workers": cache.workers, "rates_bytes_per_second": cache.rates,
                     "rounds_bytes_per_second": cache.rounds,
                     "probe_bytes": cache.probe_bytes, "cached": true}})
@@ -387,33 +427,19 @@ fn disk_reader_calibration(runtime: Option<&Path>, probe: &Probe) -> Result<Read
         });
     }
     let samples = &probe.windows;
-    let mut bufs: Vec<_> = samples.iter().map(|w| vec![0u8; w.2]).collect();
+    let mut bufs: Vec<_> = samples
+        .iter()
+        .map(|&(file, _, len)| {
+            let alignment = usize::try_from(probe.readers[file].alignment)?;
+            ring_buffer(len.div_ceil(alignment) * alignment, alignment)
+        })
+        .collect::<Result<_>>()?;
+    let mut scratch = probe.kind.reader_buffers(&probe.readers, samples)?;
     let mut rounds = Vec::with_capacity(DISK_READ_ROUNDS);
-    for round in 0..DISK_READ_ROUNDS {
-        let mut rates = [0f64; 4];
-        let order = if round.is_multiple_of(2) {
-            [0usize, 1, 2, 3]
-        } else {
-            [3usize, 2, 1, 0]
-        };
-        for index in order {
-            let workers = READER_COUNTS[index];
-            ensure!(
-                samples.len() >= workers,
-                "disk read calibration holds {} samples for {workers} readers",
-                samples.len()
-            );
-            let began = std::time::Instant::now();
-            read_samples(&probe.readers, samples, &mut bufs, workers)?;
-            let seconds = began.elapsed().as_secs_f64();
-            ensure!(
-                seconds.is_finite() && seconds > 0.0,
-                "invalid resident I1 fill duration"
-            );
-            rates[index] = probe_bytes as f64 / seconds;
-        }
-        rounds.push(rates);
-    }
+    probe_rounds(
+        |order| probe_pass(probe, &mut bufs, &mut scratch, order),
+        |rates| rounds.push(rates),
+    )?;
     let (workers, rates) = pick_disk_workers(&rounds)?;
     let cache = DiskReadWorkers {
         schema: DISK_READ_SCHEMA,
@@ -430,7 +456,7 @@ fn disk_reader_calibration(runtime: Option<&Path>, probe: &Probe) -> Result<Read
         eprintln!(
             "{}",
             serde_json::json!({"disk_read_calibration": {
-                "key": probe.key,
+                "key": probe.key, "read_kind": probe.kind,
                 "workers": workers, "rates_bytes_per_second": rates,
                 "rounds_bytes_per_second": cache.rounds,
                 "probe_bytes": probe_bytes, "requests": samples.len(), "cached": false}})
@@ -448,28 +474,95 @@ fn disk_reader_calibration(runtime: Option<&Path>, probe: &Probe) -> Result<Read
     })
 }
 
+/// One unrecorded pass, then [`DISK_READ_ROUNDS`] recorded passes. `pass` reads every window at every reader count
+/// in the order it is given and returns the rates in [`READER_COUNTS`] order.
+pub(super) fn probe_rounds(
+    mut pass: impl FnMut([usize; 4]) -> Result<[f64; 4]>,
+    mut record: impl FnMut([f64; 4]),
+) -> Result<()> {
+    pass(round_order(0))?;
+    for round in 0..DISK_READ_ROUNDS {
+        record(pass(round_order(round))?);
+    }
+    Ok(())
+}
+
+/// The reader counts of one round, ascending in even rounds and descending in odd rounds.
+pub(super) fn round_order(round: usize) -> [usize; 4] {
+    if round.is_multiple_of(2) {
+        [0, 1, 2, 3]
+    } else {
+        [3, 2, 1, 0]
+    }
+}
+
+/// One pass in `order`: the rate at a count is the probe bytes over the seconds of its read.
+fn probe_pass(
+    probe: &Probe,
+    buffers: &mut [AlignedBytes],
+    scratch: &mut [Option<AlignedBytes>],
+    order: [usize; 4],
+) -> Result<[f64; 4]> {
+    let samples = &probe.windows;
+    let bytes = probe.bytes();
+    let mut rates = [0f64; 4];
+    for index in order {
+        let workers = READER_COUNTS[index];
+        ensure!(
+            samples.len() >= workers,
+            "disk read calibration holds {} samples for {workers} readers",
+            samples.len()
+        );
+        let began = std::time::Instant::now();
+        read_samples(&probe.readers, samples, buffers, &mut scratch[..workers])?;
+        let seconds = began.elapsed().as_secs_f64();
+        ensure!(
+            seconds.is_finite() && seconds > 0.0,
+            "invalid resident I1 fill duration"
+        );
+        rates[index] = bytes as f64 / seconds;
+    }
+    Ok(rates)
+}
+
+/// A buffer of the memory kind the scan ring reads into.
+#[cfg(feature = "cuda")]
+pub(super) fn ring_buffer(bytes: usize, alignment: usize) -> Result<AlignedBytes> {
+    AlignedBytes::new_touched(bytes, alignment)
+}
+
+#[cfg(not(feature = "cuda"))]
+pub(super) fn ring_buffer(bytes: usize, alignment: usize) -> Result<AlignedBytes> {
+    AlignedBytes::new(bytes, alignment)
+}
+
+/// Each reader takes a sample in turn. A reader of the direct kind reads its window straight into the sample's
+/// buffer; one of the bounce kind reads it into its own heap buffer and copies it into the sample's buffer.
 pub(super) fn read_samples(
     readers: &[SpanReader],
     samples: &[(usize, u64, usize)],
-    buffers: &mut [Vec<u8>],
-    workers: usize,
+    buffers: &mut [AlignedBytes],
+    scratch: &mut [Option<AlignedBytes>],
 ) -> Result<()> {
-    ensure!(workers > 0, "disk read calibration reader count is zero");
+    ensure!(
+        !scratch.is_empty(),
+        "disk read calibration reader count is zero"
+    );
     ensure!(
         buffers.len() == samples.len(),
         "disk read calibration holds {} buffers for {} samples",
         buffers.len(),
         samples.len()
     );
-    let in_flight = workers.min(samples.len());
     let next = std::sync::atomic::AtomicUsize::new(0);
     // A reader takes the buffer of the sample it claimed and holds it until it is written.
     let buffers = std::sync::Mutex::new(buffers.iter_mut().map(Some).collect::<Vec<_>>());
     std::thread::scope(|scope| -> Result<()> {
-        let handles: Vec<_> = (0..in_flight)
-            .map(|_| {
+        let handles: Vec<_> = scratch
+            .iter_mut()
+            .take(samples.len())
+            .map(|bounce| {
                 scope.spawn(|| -> Result<()> {
-                    let mut bounce = AlignedBytes::new(4096, 4096)?;
                     loop {
                         let index = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         let Some(&(file, start, len)) = samples.get(index) else {
@@ -478,8 +571,14 @@ pub(super) fn read_samples(
                         let buffer = buffers.lock().expect("disk read calibration buffers")[index]
                             .take()
                             .expect("claimed once");
-                        let source = readers[file].read_window(start, len, &mut bounce)?;
-                        buffer.copy_from_slice(source);
+                        let width = u64::try_from(len)?;
+                        if let Some(bounce) = bounce.as_mut() {
+                            let span = bounce.as_mut();
+                            readers[file].read_direct(start, width, span)?;
+                            buffer.as_mut()[..len].copy_from_slice(&span[..len]);
+                        } else {
+                            readers[file].read_direct(start, width, buffer.as_mut())?;
+                        }
                     }
                 })
             })

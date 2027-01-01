@@ -900,7 +900,7 @@ impl ImageSession {
             .iter()
             .max()
             .context("image VAE has no decoder layers")?;
-        let text = dense_supply_workers(&dir, &text_manifest, Some(&options.runtime_dir))?;
+        let text = ReadKind::Bounce.calibrate(&dir, &text_manifest, Some(&options.runtime_dir))?;
         let (disk_probe_bytes, disk, ring_workers) = (text.probe_bytes, text.rate, text.workers);
         let pcie = crate::backend::gpu::calibrate::pinned_h2d_rate(&d, Some(&options.runtime_dir))?;
         let device_fixed = stored_allocation_bytes(conditioner_fixed, device_page)?

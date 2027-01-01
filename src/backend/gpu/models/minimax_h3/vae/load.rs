@@ -249,10 +249,9 @@ impl<'a> DecoderWeightLoad<'a> {
         if plan.slot_bytes > 0 {
             let order = decoder_layer_names(manifest, spec.layers);
             let slots = plan.slots.clone();
-            let workers = crate::backend::gpu::weights::disk_read::dense_supply_workers(
-                dir, manifest, runtime,
-            )?
-            .workers;
+            let workers = crate::backend::gpu::weights::disk_read::ReadKind::Bounce
+                .calibrate(dir, manifest, runtime)?
+                .workers;
             let mut dense = DenseStreaming::with_f32_cast(
                 dir,
                 manifest,

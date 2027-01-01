@@ -54,7 +54,7 @@ pub(super) fn condition_prompt(
         .image_token;
     let manifest = MappedCheckpoint::open_component(&encoder, "model")?
         .minimax_h3_conditioner_manifest(&spec, TEXT_ENCODER_LAYER)?;
-    let disk = dense_supply_workers(&encoder, &manifest, Some(runtime))?;
+    let disk = ReadKind::Bounce.calibrate(&encoder, &manifest, Some(runtime))?;
     let hidden = spec.hidden as usize;
     let fp16 = device.info.arch.fp16_stored_half();
     let upload_slot = cfg!(feature = "cuda")

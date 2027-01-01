@@ -24,9 +24,9 @@ use crate::backend::gpu::models::vision::LayerNormTower;
 use crate::backend::gpu::ops::blas::Blas;
 use crate::backend::gpu::ops::common::Ops;
 use crate::backend::gpu::weights::WeightCatalog;
+use crate::backend::gpu::weights::disk_read::ReadKind;
 use crate::backend::gpu::weights::disk_read::ReaderCalibration;
 use crate::backend::gpu::weights::disk_read::STAGE_READ_LIMIT;
-use crate::backend::gpu::weights::disk_read::dense_supply_workers;
 use crate::backend::gpu::weights::disk_read::stage_read;
 use crate::format::checkpoint::LoadPolicy;
 use crate::format::checkpoint::MappedCheckpoint;
@@ -325,7 +325,10 @@ fn run_mode(
             })
             .map(|(_, entry)| entry.bytes)
             .sum();
-        let decoder_read = bytes as f64 / dense_supply_workers(&dir, &decoder, Some(runtime))?.rate;
+        let decoder_read = bytes as f64
+            / ReadKind::Bounce
+                .calibrate(&dir, &decoder, Some(runtime))?
+                .rate;
         let pcie = crate::backend::gpu::calibrate::pinned_h2d_rate(&device, Some(runtime))?;
         let probe = 32 << 20;
         let start = std::time::Instant::now();

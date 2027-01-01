@@ -943,7 +943,7 @@ fn image_dit_4096_matches_the_frozen_cells() -> Result<()> {
                     placement,
                     &replay_budget,
                     slot_count,
-                    dense_supply_workers(&dir, &manifest, None)?.workers,
+                    ReadKind::Bounce.calibrate(&dir, &manifest, None)?.workers,
                     visits,
                 )?;
                 let resident = plan.slots.iter().filter(|slot| slot.is_none()).count();

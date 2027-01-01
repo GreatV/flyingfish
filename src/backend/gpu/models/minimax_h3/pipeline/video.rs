@@ -976,7 +976,8 @@ impl VideoSession {
             .context("video decoder lacks blocks")?;
         let fixed = stored_allocation_bytes(text_fixed, page)?
             + stored_allocation_bytes(decoder_fixed, page)?;
-        let text = dense_supply_workers(&text_dir, &text_manifest, Some(&options.runtime_dir))?;
+        let text =
+            ReadKind::Bounce.calibrate(&text_dir, &text_manifest, Some(&options.runtime_dir))?;
         let (disk_probe_bytes, disk, ring_workers) = (text.probe_bytes, text.rate, text.workers);
         let pcie =
             crate::backend::gpu::calibrate::pinned_h2d_rate(&device, Some(&options.runtime_dir))?;

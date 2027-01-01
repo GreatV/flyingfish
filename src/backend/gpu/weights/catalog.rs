@@ -598,12 +598,9 @@ impl WeightCatalog {
         let available_host = available_host
             .checked_sub(host_bytes)
             .context("dense host feature reservation exceeds available RAM")?;
-        let supply_workers = crate::backend::gpu::weights::disk_read::dense_supply_workers(
-            dir,
-            &manifest,
-            Some(runtime),
-        )?
-        .workers;
+        let supply_workers = crate::backend::gpu::weights::disk_read::ReadKind::Bounce
+            .calibrate(dir, &manifest, Some(runtime))?
+            .workers;
         let (_, mut plan, upload_slot) = Self::dense_host_fixed(
             active_layers,
             &ranges,

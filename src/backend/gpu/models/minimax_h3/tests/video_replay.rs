@@ -1634,7 +1634,9 @@ fn text_conditioner_gate(layers: usize) -> Result<()> {
             Placement::from_env()?,
             requests,
             (
-                dense_supply_workers(&gate.encoder, &gate.manifest, None)?.workers,
+                ReadKind::Bounce
+                    .calibrate(&gate.encoder, &gate.manifest, None)?
+                    .workers,
                 false,
             ),
         )?;
@@ -1845,7 +1847,9 @@ fn conditioner_composition_matches_the_fp32_reference() -> Result<()> {
         Placement::from_env()?,
         gate.cells.len(),
         (
-            dense_supply_workers(&gate.encoder, &gate.manifest, None)?.workers,
+            ReadKind::Bounce
+                .calibrate(&gate.encoder, &gate.manifest, None)?
+                .workers,
             false,
         ),
     )?;
