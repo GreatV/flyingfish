@@ -861,25 +861,19 @@ impl KeyframeEncoder {
         (frame, height, width): (&CudaSlice<u8>, usize, usize),
         eps: &CudaSlice<f32>,
     ) -> Result<KeyframeLatents> {
-        self.encode_frame(
-            (s, blas),
-            w,
-            tiles,
-            (frame, height, width),
-            eps,
-            [height, width],
-        )
+        let canvas =
+            self.encode_canvas((s, blas), w, tiles, (frame, height, width), [height, width])?;
+        self.sample_posterior(s, &canvas, eps, [height, width])
     }
 
-    pub(super) fn encode_frame<T: DeviceRepr>(
+    pub(super) fn encode_canvas<T: DeviceRepr>(
         &self,
         (s, blas): (&Arc<CudaStream>, &Blas),
         w: &mut EncodeWork,
         tiles: &VaeTiles,
         (frame, source_h, source_w): (&CudaSlice<T>, usize, usize),
-        eps: &CudaSlice<f32>,
         [height, width]: [usize; 2],
-    ) -> Result<KeyframeLatents> {
+    ) -> Result<CudaSlice<f32>> {
         let spec = &self.spec;
         let r = spec.spatial_ratio;
         ensure!(
@@ -899,12 +893,6 @@ impl KeyframeEncoder {
         let (lh, lw) = (height / r, width / r);
         let plane = lh * lw;
         let latent = spec.latent_channels;
-        ensure!(
-            eps.len() == latent * plane,
-            "posterior noise holds {} values, not {}",
-            eps.len(),
-            latent * plane
-        );
         let (rows, cols) = (&tiles.rows, &tiles.cols);
         let grid: Vec<u32> = rows
             .0
@@ -943,6 +931,25 @@ impl KeyframeEncoder {
                 .arg(&u32::try_from(lw)?)
                 .launch(flat(2 * latent * plane))?;
         }
+        Ok(canvas)
+    }
+
+    pub(super) fn sample_posterior(
+        &self,
+        s: &Arc<CudaStream>,
+        canvas: &CudaSlice<f32>,
+        eps: &CudaSlice<f32>,
+        [height, width]: [usize; 2],
+    ) -> Result<KeyframeLatents> {
+        let (lh, lw) = (
+            height / self.spec.spatial_ratio,
+            width / self.spec.spatial_ratio,
+        );
+        let (plane, latent) = (lh * lw, self.spec.latent_channels);
+        ensure!(
+            canvas.len() == 2 * latent * plane && eps.len() == latent * plane,
+            "posterior canvas/noise mismatch"
+        );
         let out = [
             s.alloc_zeros::<f32>(latent * plane)?,
             s.alloc_zeros::<f32>(latent * plane)?,
@@ -957,7 +964,7 @@ impl KeyframeEncoder {
         ];
         unsafe {
             let pointers = [
-                pointer(&canvas, s),
+                pointer(canvas, s),
                 pointer(eps, s),
                 pointer(&self.latent_table, s),
                 pointer(&out[0], s),

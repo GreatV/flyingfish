@@ -2796,3 +2796,52 @@ fn fused_updates_require_dense_lora_and_in_head_rotary() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[test]
+fn reference_cache_bytes_charges_multi_request_edit_only() -> Result<()> {
+    assert_eq!(image::reference_cache_bytes(None, 24)?, 0);
+    assert_eq!(
+        image::reference_cache_bytes(Some([1024, 1024]), 24)?,
+        3_932_160
+    );
+    assert_eq!(
+        image::reference_cache_bytes(Some([2048, 2048]), 24)?,
+        15_728_640
+    );
+    let spec = ImageSpec::parse(&serde_json::from_str(include_str!(
+        "../../../../../../tests/data/minimax-h3-image-transformer-config.json"
+    ))?)?;
+    let mut pixels = vec![0u8; 1024 * 1024 * 3];
+    for (i, b) in pixels.iter_mut().enumerate() {
+        *b = ((i * 31 + 7) % 256) as u8;
+    }
+    let img = crate::media::image::RgbImage {
+        width: 1024,
+        height: 1024,
+        pixels: pixels.clone(),
+    };
+    let pref = crate::models::minimax_h3::image_reference_vae_input(&spec, &img)?;
+    assert_eq!(pref.extent, [1024, 1024]);
+    assert_eq!(pref.rgb8, pixels);
+    assert_eq!(pref.rgb8.len(), pref.rgb_f32.len());
+    let h3 = spec.to_h3_spec();
+    let base_shape = image::ImageShape {
+        canvas: [1024, 1024],
+        latent: [64, 64],
+        output: [1024, 1024],
+        reference: None,
+        grids: Vec::new(),
+        tags: vec![crate::models::minimax_h3::TEXT_TAG; 8],
+        pixels: 0,
+    };
+    let layout = crate::models::minimax_h3::image_layout(&spec, &base_shape.tags, &[], 64, 64)?;
+    let no_ref = image::image_request_host_bytes(&spec, &h3, &base_shape, &layout)?;
+    let edit_shape = image::ImageShape {
+        reference: Some([1024, 1024]),
+        ..base_shape
+    };
+    let with_ref = image::image_request_host_bytes(&spec, &h3, &edit_shape, &layout)?;
+    assert_eq!(with_ref - no_ref, 1024 * 1024 * 15);
+    Ok(())
+}

@@ -50,14 +50,14 @@ fn image_noise_draws(
 }
 
 #[derive(PartialEq)]
-struct ImageShape {
-    canvas: [usize; 2],
-    latent: [usize; 2],
-    output: [usize; 2],
-    reference: Option<[usize; 2]>,
-    grids: Vec<crate::media::vision_input::ImageGrid>,
-    tags: Vec<u8>,
-    pixels: usize,
+pub(super) struct ImageShape {
+    pub(super) canvas: [usize; 2],
+    pub(super) latent: [usize; 2],
+    pub(super) output: [usize; 2],
+    pub(super) reference: Option<[usize; 2]>,
+    pub(super) grids: Vec<crate::media::vision_input::ImageGrid>,
+    pub(super) tags: Vec<u8>,
+    pub(super) pixels: usize,
 }
 
 impl ImageShape {
@@ -189,8 +189,21 @@ fn image_item_bytes(request: &ImageRequest, path: &PathBuf) -> Result<usize> {
         .context("image group metadata overflow")
 }
 
+pub(super) fn reference_cache_bytes(reference: Option<[usize; 2]>, c: usize) -> Result<usize> {
+    let r = crate::models::minimax_h3::VAE_SPATIAL_RATIO;
+    reference.map_or(Ok(0), |[h, w]| {
+        let rgb = h.checked_mul(w).and_then(|p| p.checked_mul(3));
+        let cv = (h / r)
+            .checked_mul(w / r)
+            .and_then(|p| p.checked_mul(8 * c));
+        rgb.zip(cv)
+            .and_then(|(a, b)| a.checked_add(b))
+            .context("ref cache overflow")
+    })
+}
+
 /// Peak host bytes held by one resident image request across sampling and decode.
-fn image_request_host_bytes(
+pub(super) fn image_request_host_bytes(
     image: &ImageSpec,
     spec: &H3Spec,
     shape: &ImageShape,
@@ -223,7 +236,7 @@ fn image_request_host_bytes(
         .context("image request rgb host extent overflow")?;
     let ref_bytes = shape.reference.map_or(Ok(0usize), |[h, w]| {
         h.checked_mul(w)
-            .and_then(|n| n.checked_mul(12))
+            .and_then(|n| n.checked_mul(15))
             .context("image request reference host extent overflow")
     })?;
     image_rows_bytes
@@ -644,6 +657,10 @@ impl ImageSession {
     pub(in crate::backend::gpu::models::minimax_h3) fn conditioner_tap(&self) -> Option<&[bf16]> {
         self.last.as_ref().map(|entry| entry.text.as_slice())
     }
+
+    pub(in crate::backend::gpu::models::minimax_h3) fn reference_encodes(&self) -> usize {
+        self.encode.as_ref().map_or(0, |(stage, _)| stage.encodes)
+    }
 }
 
 impl ImageSession {
@@ -832,8 +849,13 @@ impl ImageSession {
             0
         };
         let single_host = image_request_host_bytes(&image, &spec, &shape, &layout)?;
+        let ref_cache_bytes = reference_cache_bytes(
+            shape.reference.filter(|_| request_count > 1),
+            image.in_channels,
+        )?;
         let mut request_host_bytes = single_host
             .checked_add(entry_bytes)
+            .and_then(|n| n.checked_add(ref_cache_bytes))
             .context("resident image host extent overflow")?;
         let residual_bytes = count
             .checked_mul(text_spec.hidden as usize)
@@ -1329,7 +1351,7 @@ impl ImageSession {
         }
         let encode = encoder
             .map(|(setup, blas, bytes, weights)| -> Result<_> {
-                Ok((setup.bind(&d, weights, bytes)?, blas))
+                Ok((setup.bind(&d, weights, bytes, request_count > 1)?, blas))
             })
             .transpose()?;
         let decoder_visits = decoder_work.0.count().div_ceil(decoder_work.1);
@@ -1783,8 +1805,7 @@ impl ImageStages<'_> {
 
     fn encode(
         &mut self,
-        extent: [usize; 2],
-        rgb: &[f32],
+        pref: &crate::models::minimax_h3::ImageReferenceVaeInput,
         epsilon: &[f32],
     ) -> Result<(Vec<f32>, [usize; 2])> {
         match self {
@@ -1800,8 +1821,8 @@ impl ImageStages<'_> {
                 let out = image_encode_with_device(
                     (device.as_ref(), blas.as_ref(), &mut stage_budget),
                     model,
-                    extent,
-                    rgb,
+                    pref.extent,
+                    &pref.rgb_f32,
                     epsilon,
                 )?;
                 budget.charge_device(
@@ -1815,7 +1836,12 @@ impl ImageStages<'_> {
                     .encode
                     .as_mut()
                     .context("resident image encoder not admitted")?;
-                stage.run(&session.d, blas, extent, rgb, epsilon)
+                stage.run(
+                    (&session.d, blas),
+                    pref.extent,
+                    (&pref.rgb8, &pref.rgb_f32),
+                    epsilon,
+                )
             }
         }
     }
@@ -2059,7 +2085,7 @@ fn image_render(
     for pref in &prepared {
         let epsilon = &noise[cursor..cursor + pref.posterior];
         cursor += pref.posterior;
-        let (latent, shape) = stages.encode(pref.extent, &pref.rgb_f32, epsilon)?;
+        let (latent, shape) = stages.encode(pref, epsilon)?;
         let [lat_h, lat_w] = pref.latent_extent;
         ensure!(
             shape == [lat_h, lat_w] && latent.len() == pref.cropped,
@@ -2087,7 +2113,10 @@ fn image_render(
         std::mem::size_of_val(noise.as_slice()),
         prepared
             .iter()
-            .map(|pref| std::mem::size_of_val(pref.rgb_f32.as_slice()))
+            .map(|p| {
+                std::mem::size_of_val(p.rgb_f32.as_slice())
+                    + std::mem::size_of_val(p.rgb8.as_slice())
+            })
             .sum(),
         encoded
             .iter()

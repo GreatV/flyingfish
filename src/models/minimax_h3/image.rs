@@ -522,6 +522,7 @@ pub fn fitted_rgb(
 /// Prepared VAE encoder input and posterior/cropped latent extents for one image reference.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImageReferenceVaeInput {
+    pub rgb8: Vec<u8>,
     pub rgb_f32: Vec<f32>,
     pub extent: [usize; 2],
     pub posterior: usize,
@@ -553,6 +554,7 @@ pub fn image_reference_vae_input(
         .and_then(|n| n.checked_mul(lat_w))
         .context("reference latent extent overflows")?;
     Ok(ImageReferenceVaeInput {
+        rgb8: fitted.pixels,
         rgb_f32,
         extent: [height, width],
         posterior,

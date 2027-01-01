@@ -544,6 +544,10 @@ pub(in crate::backend::gpu::models::minimax_h3) struct ImageEncodeStage {
     work: EncodeWork,
     tiles: VaeTiles,
     extent: [usize; 2],
+    cache_enabled: bool,
+    cache: Option<(Vec<u8>, Vec<f32>)>,
+    #[cfg(test)]
+    pub(in crate::backend::gpu::models::minimax_h3) encodes: usize,
 }
 
 pub(in crate::backend::gpu::models::minimax_h3) struct ImageEncodeSetup {
@@ -644,6 +648,7 @@ impl ImageEncodeSetup {
         device: &Device,
         encoder: KeyframeEncoder,
         bytes: usize,
+        cache_enabled: bool,
     ) -> Result<ImageEncodeStage> {
         let work = EncodeWork::allocate(
             &device.stream,
@@ -660,6 +665,10 @@ impl ImageEncodeSetup {
             work,
             tiles: self.tiles,
             extent: self.extent,
+            cache_enabled,
+            cache: None,
+            #[cfg(test)]
+            encodes: 0,
         })
     }
 }
@@ -667,10 +676,9 @@ impl ImageEncodeSetup {
 impl ImageEncodeStage {
     pub(in crate::backend::gpu::models::minimax_h3) fn run(
         &mut self,
-        device: &Device,
-        blas: &Blas,
+        (device, blas): (&Device, &Blas),
         extent: [usize; 2],
-        rgb: &[f32],
+        (rgb8, rgb): (&[u8], &[f32]),
         noise: &[f32],
     ) -> Result<(Vec<f32>, [usize; 2])> {
         ensure!(
@@ -678,6 +686,7 @@ impl ImageEncodeStage {
             "reference extent {extent:?} differs from admitted {:?}",
             self.extent
         );
+        ensure!(rgb8.len() == rgb.len(), "image VAE RGB8 extent mismatch");
         ensure!(
             rgb.iter()
                 .all(|v| v.is_finite() && (0.0..=255.0).contains(v)),
@@ -689,21 +698,34 @@ impl ImageEncodeStage {
         );
         let shape = image_encode_shape(&self.encoder.spec, extent, rgb.len(), noise.len())?;
         let s = &device.stream;
-        let pixels = s.clone_htod(rgb)?;
         let noise = s.clone_htod(noise)?;
-        let [_, _, latents] = self.encoder.encode_frame(
-            (s, blas),
-            &mut self.work,
-            &self.tiles,
-            (&pixels, extent[0], extent[1]),
-            &noise,
-            shape.0,
-        )?;
+        let canvas = match self.cache.as_ref().filter(|(k, _)| k.as_slice() == rgb8) {
+            Some((_, cached)) => s.clone_htod(cached)?,
+            None => {
+                self.cache = None;
+                let pixels = s.clone_htod(rgb)?;
+                #[cfg(test)]
+                {
+                    self.encodes += 1;
+                }
+                self.encoder.encode_canvas(
+                    (s, blas),
+                    &mut self.work,
+                    &self.tiles,
+                    (&pixels, extent[0], extent[1]),
+                    shape.0,
+                )?
+            }
+        };
+        let [_, _, latents] = self.encoder.sample_posterior(s, &canvas, &noise, shape.0)?;
         let output = s.clone_dtoh(&latents)?;
         ensure!(
             output.iter().all(|v| v.is_finite()),
             "image VAE encoder output is nonfinite"
         );
+        if self.cache_enabled && self.cache.is_none() {
+            self.cache = Some((rgb8.to_vec(), s.clone_dtoh(&canvas)?));
+        }
         Ok((output, shape.1))
     }
 }
@@ -782,14 +804,14 @@ pub(in crate::backend::gpu::models::minimax_h3) fn encode_image_device(
         work_budget,
     )?;
     budget.charge_device("image_encoder_work", work.device_bytes())?;
-    let [_, _, latents] = encoder.encode_frame(
+    let canvas = encoder.encode_canvas(
         (&device.stream, blas),
         &mut work,
         &tiles,
         (rgb, extent[0], extent[1]),
-        epsilon,
         shape.0,
     )?;
+    let [_, _, latents] = encoder.sample_posterior(&device.stream, &canvas, epsilon, shape.0)?;
     Ok((latents, shape.1))
 }
 
