@@ -1357,6 +1357,9 @@ impl ImageSession {
         );
         let mut shared = SharedSlots::new(&d, slot_bytes)?;
         let mut dit = bind_dit(&d, &mut sample_blas, &mut budget, shared.as_mut())?;
+        if let Some(tier) = &mut dit.tier {
+            tier.ready()?;
+        }
         if let Some(pair) = &mut shared {
             pair.park(&mut dit.tier.as_mut().context("shared DiT tier missing")?.dense)?;
         }
