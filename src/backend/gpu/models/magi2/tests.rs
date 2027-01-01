@@ -550,9 +550,18 @@ fn forward_bytes_and_streamed_reservation_match_official_spec() -> Result<()> {
     Ok(())
 }
 
-/// CPU unit test of `expert_sub_rows` across 4090, A4000, A100, and small-budget clamps.
 #[test]
 fn expert_sub_rows_scales_with_device_l2_and_sms() {
+    use crate::backend::setup::DeviceArchitecture::{Cuda, Hip};
+
+    for sm in [86, 89, 90] {
+        assert!(split_experts_arch(&Cuda(sm)));
+    }
+    for sm in [75, 80, 120, 121] {
+        assert!(!split_experts_arch(&Cuda(sm)));
+    }
+    assert!(!split_experts_arch(&Hip("gfx1151".into())));
+    assert_eq!(expert_sub_rows(50 << 20, 132, 2048), 8448);
     assert_eq!(expert_sub_rows(72 << 20, 128, 2048).min(230_912), 8192);
     assert_eq!(expert_sub_rows(4 << 20, 48, 2048).min(230_912), 3072);
     assert_eq!(expert_sub_rows(40 << 20, 108, 2048).min(230_912), 6912);
