@@ -1,4 +1,5 @@
 use super::*;
+use crate::backend::gpu::weights::disk_read::ReadKind;
 
 #[test]
 #[ignore = "requires GPU and a dense streaming window"]
@@ -291,8 +292,7 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
         &device,
         None,
         Some(2),
-        crate::backend::gpu::weights::disk_read::dense_supply_workers(root, &manifest, None)?
-            .workers,
+        ReadKind::Bounce.calibrate(root, &manifest, None)?.workers,
     )
     .and_then(|mut dense| {
         populate(&mut dense)?;
@@ -339,8 +339,7 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
             &device,
             None,
             Some(repeats),
-            crate::backend::gpu::weights::disk_read::dense_supply_workers(root, &manifest, None)?
-                .workers,
+            ReadKind::Bounce.calibrate(root, &manifest, None)?.workers,
         )?;
         if host_layers == 4 {
             ensure!(
@@ -444,8 +443,7 @@ fn dense_slots_preserve_native_bytes_across_host_disk_reuse_gpu() -> Result<()> 
         &device,
         None,
         None,
-        crate::backend::gpu::weights::disk_read::dense_supply_workers(root, &manifest, None)?
-            .workers,
+        ReadKind::Bounce.calibrate(root, &manifest, None)?.workers,
     )?;
     let layer = dense
         .layers
@@ -1631,7 +1629,7 @@ fn dense_one_visit_disk_nan_rejected_at_prefetch_gpu() -> Result<()> {
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_MAGI2_TEXT_ENCODER, FF_MAGI2_TEXT_REF_BITS"]
 fn magi2_text_one_shot_forced_workers_1_and_2_cold_gpu() -> Result<()> {
     use crate::backend::gpu::weights::disk_read::{
-        dense_supply_workers, forget_reader_calibration, plant_reader_calibration,
+        forget_reader_calibration, plant_reader_calibration,
     };
     crate::test_support::gpu_window("GPU window not acknowledged")?;
     let encoder = std::path::PathBuf::from(
@@ -1656,7 +1654,7 @@ fn magi2_text_one_shot_forced_workers_1_and_2_cold_gpu() -> Result<()> {
         forget_reader_calibration(&encoder)?;
         let t0 = std::time::Instant::now();
         // Run the real uncached probe inside the cold timer, then pin only the selected worker count.
-        let _ = dense_supply_workers(&encoder, &manifest, Some(rt.path()))?;
+        let _ = ReadKind::Bounce.calibrate(&encoder, &manifest, Some(rt.path()))?;
         forget_reader_calibration(&encoder)?;
         let planted = plant_reader_calibration(rt.path(), &encoder, rates)?;
         ensure!(

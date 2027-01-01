@@ -44,7 +44,7 @@ use crate::backend::gpu::ops::blas::Blas;
 use crate::backend::gpu::ops::common as ops;
 use crate::backend::gpu::ops::common::flat;
 use crate::backend::gpu::ops::linear::LinearBiasMode;
-use crate::backend::gpu::weights::disk_read::dense_supply_workers;
+use crate::backend::gpu::weights::disk_read::ReadKind;
 use crate::format::checkpoint::MappedCheckpoint;
 use crate::format::checkpoint::TensorManifest;
 use crate::models::minimax_h3::AdalnPlan;
@@ -757,7 +757,8 @@ impl Dit {
                 .context("HyperFlow wscale bytes")?;
         }
         let ffn_profile = FfnBlockProfile::from_manifest(spec, base.manifest, r, &d.info)?;
-        let disk = dense_supply_workers(&base.reader.dir, base.manifest, runtime.as_deref())?;
+        let disk =
+            ReadKind::Bounce.calibrate(&base.reader.dir, base.manifest, runtime.as_deref())?;
         let workers = disk.workers;
         let stored_table = if hyperflow {
             let (_, charged_owned) =

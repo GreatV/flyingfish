@@ -2,7 +2,7 @@
 use super::calibrate::{CALIBRATIONS, DirectoryKey};
 #[cfg(test)]
 use super::calibrate::{
-    DISK_READ_ROUNDS, DISK_READ_SCHEMA, DiskReadWorkers, Probe, pick_disk_workers,
+    DISK_READ_ROUNDS, DISK_READ_SCHEMA, DiskReadWorkers, Probe, ReadKind, pick_disk_workers,
 };
 use super::calibrate::{directory_key, median_rate};
 use crate::experts::disk::{AlignedBytes, SpanReader};
@@ -829,7 +829,7 @@ pub(crate) fn plant_stage_bound(
 }
 
 #[cfg(test)]
-pub(super) fn test_probe(dir: &Path) -> Result<Probe> {
+pub(super) fn test_probe(dir: &Path, kind: ReadKind) -> Result<Probe> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
@@ -841,7 +841,7 @@ pub(super) fn test_probe(dir: &Path) -> Result<Probe> {
         }
     }
     files.sort();
-    Probe::open(files)
+    Probe::open(files, kind)
 }
 
 #[cfg(test)]
@@ -850,7 +850,7 @@ pub(crate) fn plant_reader_calibration(
     dir: &Path,
     rates: [f64; 4],
 ) -> Result<usize> {
-    let probe = test_probe(dir)?;
+    let probe = test_probe(dir, ReadKind::Bounce)?;
     let rounds = vec![rates; DISK_READ_ROUNDS];
     let (workers, rates) = pick_disk_workers(&rounds)?;
     std::fs::write(
@@ -890,11 +890,13 @@ pub(crate) fn probed_counts(dir: &Path) -> Result<Vec<usize>> {
 
 #[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
 pub(crate) fn forget_reader_calibration(dir: &Path) -> Result<()> {
-    let key = test_probe(dir)?.key;
-    CALIBRATIONS
-        .lock()
-        .expect("reader calibrations")
-        .probes
-        .remove(&key);
+    for kind in [ReadKind::Bounce, ReadKind::Direct] {
+        let key = test_probe(dir, kind)?.key;
+        CALIBRATIONS
+            .lock()
+            .expect("reader calibrations")
+            .probes
+            .remove(&key);
+    }
     Ok(())
 }

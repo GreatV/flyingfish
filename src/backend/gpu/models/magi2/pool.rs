@@ -678,16 +678,14 @@ impl Model {
             .next_multiple_of(segment)
             + forward_bytes(spec, page, rows, 0, width, blocks, budget.expert_sub)
             + pinned_mapping_bytes(3, batch + 2 * budget.alignment, page, unified);
-        let (workers, rate) = if all_gpu <= gpu {
-            (1, 0.)
-        } else {
-            let calibration = crate::backend::gpu::weights::disk_read::dense_supply_workers(
-                &self.dir,
-                &self.manifest,
-                self.rt.blas.runtime(),
-            )?;
-            (calibration.workers, calibration.rate)
-        };
+        let (workers, rate) =
+            if all_gpu <= gpu {
+                (1, 0.)
+            } else {
+                let calibration = crate::backend::gpu::weights::disk_read::ReadKind::Direct
+                    .calibrate(&self.dir, &self.manifest, self.rt.blas.runtime())?;
+                (calibration.workers, calibration.rate)
+            };
         let pause = if all_gpu <= gpu {
             0.
         } else {

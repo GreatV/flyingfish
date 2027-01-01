@@ -963,8 +963,9 @@ pub(crate) fn dense_stream_facts(
             crate::experts::disk::DiskReader::aligned_staging_bytes(offset, len, alignment)?,
         );
     }
-    let workers =
-        super::weights::disk_read::dense_supply_workers(dir, manifest, Some(runtime))?.workers;
+    let workers = disk_read::ReadKind::Bounce
+        .calibrate(dir, manifest, Some(runtime))?
+        .workers;
     Ok((layers, staging, workers))
 }
 

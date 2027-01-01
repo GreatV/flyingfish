@@ -41,7 +41,7 @@ pub(super) fn stage_read_rates(
     stages: [(&Path, &TensorManifest); 3],
 ) -> Result<StageRatesRead> {
     let [text, transformer, decoder] =
-        stages.map(|(dir, manifest)| dense_supply_workers(dir, manifest, Some(runtime)));
+        stages.map(|(dir, manifest)| ReadKind::Bounce.calibrate(dir, manifest, Some(runtime)));
     let calibrations = [text?, transformer?, decoder?];
     let counts = [workers, calibrations[1].workers, calibrations[2].workers];
     let mut disk = [0.0; 3];

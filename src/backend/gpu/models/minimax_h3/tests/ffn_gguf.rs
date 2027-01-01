@@ -2034,7 +2034,9 @@ fn gguf_streamed_slots_match_resident_weights() -> Result<()> {
                     placement,
                     crate::generate::prefill::placement_visits(2, 1)?,
                     (
-                        dense_supply_workers(&gguf_dir, &manifest, None)?.workers,
+                        ReadKind::Bounce
+                            .calibrate(&gguf_dir, &manifest, None)?
+                            .workers,
                         false,
                     ),
                     false,

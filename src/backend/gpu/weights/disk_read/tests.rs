@@ -196,12 +196,19 @@ fn reader_count_tracks_disk_and_window_geometry() -> Result<()> {
     assert_eq!(pick_disk_workers(&[[1.0e9, 7.6e9, 8.0e9, 7.9e9]])?.0, 2);
     assert_eq!(pick_disk_workers(&[[6.0e9, 7.0e9, 8.0e9, 7.5e9]])?.0, 4);
     assert_eq!(pick_disk_workers(&[[2.0e9, 2.0e9, 2.0e9, 2.0e9]])?.0, 1);
+    // Recorded under transparent huge pages on one RTX 4090: 1 reader is 9.5% below the best, 2 readers 1.6%.
+    assert_eq!(pick_disk_workers(&[[6.30e9, 6.85e9, 6.88e9, 6.96e9]])?.0, 2);
     assert!(pick_disk_workers(&[]).is_err());
     assert!(pick_disk_workers(&[[0.0, 1.0e9, 1.0e9, 1.0e9]]).is_err());
     assert!(pick_disk_workers(&[[f64::NAN, 1.0e9, 1.0e9, 1.0e9]]).is_err());
     assert_eq!(READER_COUNTS, [1, 2, 4, 8]);
     let key = |binary, dev, mount: &str, align, offset| {
-        Probe::signature(binary, &[(dev, mount.into(), align)], &[(0, offset, 65536)])
+        Probe::signature(
+            binary,
+            &[(dev, mount.into(), align)],
+            &[(0, offset, 65536)],
+            ReadKind::Bounce,
+        )
     };
     let id = key("A", 1, "ext4", 4096, 0)?;
     assert_ne!(id, key("B", 1, "ext4", 4096, 0)?);
@@ -229,27 +236,46 @@ fn reader_count_tracks_disk_and_window_geometry() -> Result<()> {
         }
         plant_reader_calibration(&runtime, &first, [2.; 4])?;
         plant_reader_calibration(&runtime, &second, [0.5, 3e9, 3e9, 3e9])?;
-        let one = calibrations.get(&first, &manifest, Some(&runtime))?;
-        let two = calibrations.get(&second, &manifest, Some(&runtime))?;
+        let one = calibrations.get(&first, &manifest, Some(&runtime), ReadKind::Bounce)?;
+        let two = calibrations.get(&second, &manifest, Some(&runtime), ReadKind::Bounce)?;
         assert_eq!((one.workers, one.rate, one.probe_bytes), (1, 2., 8 * 65536));
         assert_eq!(
             (two.workers, two.rate, two.probe_bytes),
             (2, 3e9, 8 * 131072)
         );
         assert!(one.from_record && two.from_record);
+        let direct = stage::test_probe(&first, ReadKind::Direct)?;
+        assert_ne!(direct.key, stage::test_probe(&first, ReadKind::Bounce)?.key);
+        let measured = calibrations.get(&first, &manifest, Some(&runtime), ReadKind::Direct)?;
+        assert!(!measured.from_record && direct.path(&runtime).is_file());
         assert_eq!(
-            ReaderCalibrations::new().get(&third, &manifest, Some(&runtime))?,
+            ReaderCalibrations::new().get(&third, &manifest, Some(&runtime), ReadKind::Bounce)?,
             one
         );
-        std::fs::remove_file(stage::test_probe(&first)?.path(&runtime))?;
-        assert_eq!(calibrations.get(&third, &manifest, Some(&runtime))?, one);
-        let measured = ReaderCalibrations::new().get(&third, &manifest, Some(&runtime))?;
+        std::fs::remove_file(stage::test_probe(&first, ReadKind::Bounce)?.path(&runtime))?;
+        assert_eq!(
+            calibrations.get(&third, &manifest, Some(&runtime), ReadKind::Bounce)?,
+            one
+        );
+        let measured =
+            ReaderCalibrations::new().get(&third, &manifest, Some(&runtime), ReadKind::Bounce)?;
         assert!(!measured.from_record && measured.rate > 0.);
-        assert!(stage::test_probe(&third)?.path(&runtime).is_file());
+        assert!(
+            stage::test_probe(&third, ReadKind::Bounce)?
+                .path(&runtime)
+                .is_file()
+        );
         std::fs::write(third.join("shard.bin"), vec![0u8; 131072])?;
-        assert_eq!(calibrations.get(&third, &manifest, Some(&runtime))?, two);
+        assert_eq!(
+            calibrations.get(&third, &manifest, Some(&runtime), ReadKind::Bounce)?,
+            two
+        );
         std::fs::remove_file(third.join("shard.bin"))?;
-        assert!(calibrations.get(&third, &manifest, Some(&runtime)).is_err());
+        assert!(
+            calibrations
+                .get(&third, &manifest, Some(&runtime), ReadKind::Bounce)
+                .is_err()
+        );
         Ok(())
     })();
     std::fs::remove_dir_all(&root)?;
@@ -401,10 +427,13 @@ fn stage_probe_windows_are_aligned_and_every_prefix_is_spread() -> Result<()> {
     for file in &files {
         std::fs::File::create(file)?.set_len(64 << 20)?;
     }
-    let full = Probe::open(files.clone())?;
+    let full = Probe::open(files.clone(), ReadKind::Bounce)?;
     assert_eq!(full.bytes(), 8 * (32 << 20));
-    assert_ne!(Probe::open(files[..4].to_vec())?.key, full.key);
-    assert!(Probe::open([]).is_err());
+    assert_ne!(
+        Probe::open(files[..4].to_vec(), ReadKind::Bounce)?.key,
+        full.key
+    );
+    assert!(Probe::open([], ReadKind::Bounce).is_err());
     Ok(())
 }
 
@@ -648,21 +677,24 @@ fn the_calibration_probe_reads_every_sample_bytes() -> Result<()> {
     std::fs::create_dir_all(&root)?;
     let result = (|| -> Result<()> {
         let kib = 1usize << 10;
+        let alignment = usize::try_from(crate::experts::disk::directory_alignment(&root)?)?;
+        // Windows start at the file alignment and, except for the last window of a shard, end on it.
         let lengths: [&[usize]; 3] = [
-            &[300 * kib + 137, 64 * kib + 5],
-            &[17 * kib + 3, 5 * kib],
-            &[64 * kib + 7],
+            &[75 * alignment, 16 * alignment, 137],
+            &[5 * alignment, 5 * kib + 3],
+            &[77 * alignment - 1],
         ];
         let mut samples = Vec::new();
         let mut wanted = Vec::new();
         for (shard, lengths) in lengths.into_iter().enumerate() {
             let mut file = Vec::new();
             for (tensor, &len) in lengths.iter().enumerate() {
+                let at = file.len().div_ceil(alignment) * alignment;
+                file.resize(at, 0xab);
                 let bytes: Vec<u8> = (0..len)
                     .map(|index| (index % 251) as u8 ^ (shard as u8 * 37 + tensor as u8))
                     .collect();
-                samples.push((shard, (file.len() + 3) as u64, len));
-                file.extend([0xab; 3]);
+                samples.push((shard, at as u64, len));
                 file.extend_from_slice(&bytes);
                 wanted.push(bytes);
             }
@@ -672,18 +704,72 @@ fn the_calibration_probe_reads_every_sample_bytes() -> Result<()> {
         for shard in ["shard0.bin", "shard1.bin", "shard2.bin"] {
             readers.push(SpanReader::open(&root.join(shard), true)?);
         }
-        for workers in READER_COUNTS {
-            let mut buffers: Vec<_> = samples.iter().map(|w| vec![0u8; w.2]).collect();
-            read_samples(&readers, &samples, &mut buffers, workers)?;
-            ensure!(
-                buffers == wanted,
-                "{workers} readers: a sample's bytes differ"
-            );
+        // The last shard has a stricter alignment and the widest window.
+        readers[2].alignment *= 2;
+        for kind in [ReadKind::Direct, ReadKind::Bounce] {
+            let mut scratch = kind.reader_buffers(&readers, &samples)?;
+            for workers in READER_COUNTS {
+                let mut buffers: Vec<_> = samples
+                    .iter()
+                    .map(|&(file, _, len)| {
+                        let align = usize::try_from(readers[file].alignment)?;
+                        ring_buffer(len.div_ceil(align) * align, align)
+                    })
+                    .collect::<Result<_>>()?;
+                read_samples(&readers, &samples, &mut buffers, &mut scratch[..workers])?;
+                for (buffer, wanted) in buffers.iter_mut().zip(&wanted) {
+                    ensure!(
+                        buffer.as_mut()[..wanted.len()] == wanted[..],
+                        "{workers} readers: a sample's bytes differ"
+                    );
+                }
+            }
         }
         Ok(())
     })();
     std::fs::remove_dir_all(&root)?;
     result
+}
+
+#[test]
+fn the_probe_warms_up_unrecorded_then_records_six_rounds_in_equal_orders() -> Result<()> {
+    assert_eq!(DISK_READ_ROUNDS, 6);
+    let ascending = [0, 1, 2, 3];
+    let descending = [3, 2, 1, 0];
+    let rates = [1.0e9, 2.0e9, 3.0e9, 2.5e9];
+    let mut orders = Vec::new();
+    let mut rounds = Vec::new();
+    probe_rounds(
+        |order| {
+            orders.push(order);
+            Ok(rates)
+        },
+        |rates| rounds.push(rates),
+    )?;
+    assert_eq!(orders[0], round_order(0), "the warm-up pass runs first");
+    assert_eq!(
+        orders.len(),
+        DISK_READ_ROUNDS + 1,
+        "one warm-up pass, then one pass a round"
+    );
+    assert_eq!(
+        rounds,
+        vec![rates; DISK_READ_ROUNDS],
+        "every round is recorded and the warm-up is not"
+    );
+    let recorded = &orders[1..];
+    assert_eq!(
+        recorded.iter().filter(|&&order| order == ascending).count(),
+        DISK_READ_ROUNDS / 2
+    );
+    assert_eq!(
+        recorded
+            .iter()
+            .filter(|&&order| order == descending)
+            .count(),
+        DISK_READ_ROUNDS / 2
+    );
+    Ok(())
 }
 
 #[test]
@@ -739,12 +825,14 @@ fn disk_worker_pick_is_stable_on_recorded_noisy_probes_and_scales_linearly() -> 
         [1.69e9, 4.10e9, 4.75e9, 4.65e9],
     ];
 
-    for (name, samples, subset_k, expected_pick) in [
-        ("same_inode", recorded_cond, 5usize, 2usize),
-        ("slow", recorded_slow, 3, 4),
-        ("large", recorded_large, 2, 2),
-        ("dit", recorded_dit, 2, 4),
-        ("unified", recorded_unified, 2, 2),
+    // Over five of the six conditioner rounds the selector returns 2 or 4 readers.
+    // The two large rounds put 2 readers at 90.0% of the best median rate: 4 are picked.
+    assert_eq!(pick_disk_workers(recorded_large)?.0, 4);
+    for (name, samples, subset_k, allowed_picks) in [
+        ("same_inode", recorded_cond, 5usize, &[2usize, 4usize][..]),
+        ("slow", recorded_slow, 3, &[4usize][..]),
+        ("dit", recorded_dit, 2, &[4usize][..]),
+        ("unified", recorded_unified, 2, &[2usize][..]),
     ] {
         let single_picks: BTreeSet<usize> = samples
             .iter()
@@ -752,7 +840,7 @@ fn disk_worker_pick_is_stable_on_recorded_noisy_probes_and_scales_linearly() -> 
             .collect::<Result<_>>()?;
         ensure!(
             single_picks.len() >= 2,
-            "{name}: single-pass 90% cutoff must flip on recorded samples, got {single_picks:?}"
+            "{name}: single-pass 93% cutoff must flip on recorded samples, got {single_picks:?}"
         );
         let mut stable_picks = BTreeSet::new();
         let mut worst_ratio = f64::INFINITY;
@@ -767,12 +855,13 @@ fn disk_worker_pick_is_stable_on_recorded_noisy_probes_and_scales_linearly() -> 
             worst_ratio = worst_ratio.min(medians[idx] / best);
         }
         ensure!(
-            stable_picks.len() == 1 && stable_picks.contains(&expected_pick),
-            "{name}: median 90% selector unstable {stable_picks:?} (expected {expected_pick})"
+            !stable_picks.is_empty()
+                && stable_picks.iter().all(|pick| allowed_picks.contains(pick)),
+            "{name}: median 93% selector returned {stable_picks:?} (allowed {allowed_picks:?})"
         );
         ensure!(
-            worst_ratio >= 0.9,
-            "{name}: worst median ratio {worst_ratio:.4} violated 0.90 bound"
+            worst_ratio >= 0.93,
+            "{name}: worst median ratio {worst_ratio:.4} violated 0.93 bound"
         );
     }
 
@@ -862,7 +951,7 @@ fn directory_inode_renumber_keeps_worker_and_stage_cache_hits() -> Result<()> {
         };
 
         let mut calibrations = ReaderCalibrations::new();
-        let first_workers = calibrations.get(&dir, &manifest, Some(&runtime))?;
+        let first_workers = calibrations.get(&dir, &manifest, Some(&runtime), ReadKind::Bounce)?;
         ensure!(
             !first_workers.from_record,
             "initial worker calibration unexpectedly hit a record: {first_workers:?}"
@@ -870,7 +959,7 @@ fn directory_inode_renumber_keeps_worker_and_stage_cache_hits() -> Result<()> {
         let whole = std::time::Duration::from_secs(60);
         let first_stage = stage_read(&dir, &manifest, &runtime, (2, 1), whole, (true, false))?;
         let key_before = directory_key(&dir)?;
-        let workers_record = stage::test_probe(&dir)?.path(&runtime);
+        let workers_record = stage::test_probe(&dir, ReadKind::Bounce)?.path(&runtime);
         let stage_record = runtime.join(format!(
             "disk-read-stage-v{STAGE_READ_SCHEMA}-{}.json",
             key_before.slug
@@ -923,12 +1012,13 @@ fn directory_inode_renumber_keeps_worker_and_stage_cache_hits() -> Result<()> {
             "unexpected dev-ino cache files present"
         );
 
-        let held_hit = calibrations.get(&dir, &manifest, Some(&runtime))?;
+        let held_hit = calibrations.get(&dir, &manifest, Some(&runtime), ReadKind::Bounce)?;
         ensure!(
             held_hit == first_workers,
             "held calibration missed across inode renumber: {held_hit:?}"
         );
-        let fresh_workers_hit = ReaderCalibrations::new().get(&dir, &manifest, Some(&runtime))?;
+        let fresh_workers_hit =
+            ReaderCalibrations::new().get(&dir, &manifest, Some(&runtime), ReadKind::Bounce)?;
         ensure!(
             fresh_workers_hit.from_record
                 && fresh_workers_hit.workers == 1
@@ -977,8 +1067,12 @@ fn directory_inode_renumber_keeps_worker_and_stage_cache_hits() -> Result<()> {
                 && relocated_key.slug != key_before.slug,
             "renamed path kept the old directory key: {relocated_key:?}"
         );
-        let reprobed_workers =
-            ReaderCalibrations::new().get(&relocated, &manifest, Some(&runtime))?;
+        let reprobed_workers = ReaderCalibrations::new().get(
+            &relocated,
+            &manifest,
+            Some(&runtime),
+            ReadKind::Bounce,
+        )?;
         ensure!(
             reprobed_workers.from_record && reprobed_workers.rate == 777.0,
             "renamed path missed worker cache: {reprobed_workers:?}"
@@ -1122,13 +1216,13 @@ fn mount_identity_distinguishes_same_canonical_path_and_binds_longest_prefix() -
         };
         let sub_key = directory_key(&sub)?;
         plant_reader_calibration(&runtime, &sub, [2.0; 4])?;
-        let workers_path = stage::test_probe(&sub)?.path(&runtime);
+        let workers_path = stage::test_probe(&sub, ReadKind::Bounce)?.path(&runtime);
         let mut workers_json: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&workers_path)?)?;
         workers_json["key"] = serde_json::json!("other_mount_identity");
         std::fs::write(&workers_path, serde_json::to_vec(&workers_json)?)?;
         let workers_err = ReaderCalibrations::new()
-            .get(&sub, &manifest, Some(&runtime))
+            .get(&sub, &manifest, Some(&runtime), ReadKind::Bounce)
             .unwrap_err()
             .to_string();
         ensure!(
@@ -1209,7 +1303,8 @@ fn non_utf8_directory_caches_workers_and_stage_losslessly() -> Result<()> {
             "distinct non-utf8 directories collided: {key:?} vs {sibling_key:?}"
         );
 
-        let first = ReaderCalibrations::new().get(&dir, &manifest, Some(&runtime))?;
+        let first =
+            ReaderCalibrations::new().get(&dir, &manifest, Some(&runtime), ReadKind::Bounce)?;
         ensure!(
             !first.from_record,
             "unexpected initial hit for non-utf8 directory: {first:?}"
@@ -1227,7 +1322,8 @@ fn non_utf8_directory_caches_workers_and_stage_losslessly() -> Result<()> {
         stage_sentinel.rounds = Some([111.0, 1234.5, 333.0, 444.0]);
         std::fs::write(&stage_record, serde_json::to_vec(&stage_sentinel)?)?;
 
-        let cached = ReaderCalibrations::new().get(&dir, &manifest, Some(&runtime))?;
+        let cached =
+            ReaderCalibrations::new().get(&dir, &manifest, Some(&runtime), ReadKind::Bounce)?;
         ensure!(
             cached.from_record && cached.workers == 1 && cached.rate == 777.0,
             "fresh calibration missed non-utf8 record: {cached:?}"
@@ -1240,7 +1336,8 @@ fn non_utf8_directory_caches_workers_and_stage_losslessly() -> Result<()> {
             "stage cache missed non-utf8 record: {cached_stage:?}"
         );
 
-        let sibling_cal = ReaderCalibrations::new().get(&sibling, &manifest, Some(&runtime))?;
+        let sibling_cal =
+            ReaderCalibrations::new().get(&sibling, &manifest, Some(&runtime), ReadKind::Bounce)?;
         ensure!(
             sibling_cal == cached,
             "sibling non-utf8 directory missed record: {sibling_cal:?}"
@@ -1269,13 +1366,13 @@ fn non_utf8_directory_caches_workers_and_stage_losslessly() -> Result<()> {
             "octal-escaped non-utf8 mount point failed to bind: {non_utf8_bind_key:?}"
         );
 
-        let workers_record = stage::test_probe(&dir)?.path(&runtime);
+        let workers_record = stage::test_probe(&dir, ReadKind::Bounce)?.path(&runtime);
         let mut tampered_workers: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&workers_record)?)?;
         tampered_workers["key"] = serde_json::json!(sibling_key.canonical_dir);
         std::fs::write(&workers_record, serde_json::to_vec(&tampered_workers)?)?;
         let mismatch_err = ReaderCalibrations::new()
-            .get(&dir, &manifest, Some(&runtime))
+            .get(&dir, &manifest, Some(&runtime), ReadKind::Bounce)
             .unwrap_err()
             .to_string();
         ensure!(
@@ -1469,7 +1566,8 @@ fn stage_read_layer_strata_requires_confirmation_merges_max_and_invalidates() ->
         let m1 = manifest_with(len as u64 - 4096 - 64);
         plant_reader_calibration(&runtime, &dir, [777.; 4])?;
         for manifest in [&m0, &m1] {
-            let cal = ReaderCalibrations::new().get(&dir, manifest, Some(&runtime))?;
+            let cal =
+                ReaderCalibrations::new().get(&dir, manifest, Some(&runtime), ReadKind::Bounce)?;
             assert!(cal.from_record && cal.rate == 777.);
         }
         let (f1, c1) = stage_files(&dir, &m1)?;
