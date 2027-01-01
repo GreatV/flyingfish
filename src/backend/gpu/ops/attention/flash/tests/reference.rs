@@ -2265,6 +2265,161 @@ fn native_prefill_reference_gpu() -> Result<()> {
 }
 
 #[cfg(feature = "rocm")]
+fn video_window_errors(
+    stream: &Arc<CudaStream>,
+    lengths: &[usize],
+    limits: &serde_json::Value,
+) -> Result<usize> {
+    let rows = lengths.iter().sum();
+    let width = 32 * 64;
+    let case = Case {
+        name: "video-window".into(),
+        d: 64,
+        hq: 32,
+        hkv: 32,
+        mode: "bidirectional".into(),
+        seed: 47,
+        rows,
+        start: 0,
+        keys: rows,
+        extent: 0,
+        capacity: rows,
+        pitch: if lengths.len() == 28 {
+            width
+        } else {
+            width + 8
+        },
+        scale: Some(0.125),
+    };
+    let mut buffers = case.buffers(stream)?;
+    let q = stream.clone_dtoh(&buffers.q)?;
+    let k = stream.clone_dtoh(&buffers.k)?;
+    let v = stream.clone_dtoh(&buffers.v)?;
+    let mut offsets = vec![0u32];
+    let mut samples = Vec::new();
+    let mut expected = Vec::new();
+    let mut expected_lse = Vec::new();
+    for &length in lengths {
+        let first = *offsets.last().context("missing window start")? as usize;
+        offsets.push((first + length).try_into()?);
+        for row in 0..length {
+            if length > 128 && ![0, 127, 128, 1791, 1792, length - 1].contains(&row) {
+                continue;
+            }
+            samples.push((first + row, first * 32 + row, length));
+            let (o, l) = flash_f64_oracle(
+                &FlashOracle {
+                    q: &q[(first + row) * case.pitch..],
+                    k: &k[first * 64..],
+                    v: &v[first * 64..],
+                    rows: 1,
+                    keys: length,
+                    capacity: rows,
+                    q_pitch: case.pitch,
+                    hq: 32,
+                    hkv: 32,
+                    d: 64,
+                    scale: 0.125,
+                    fp16: false,
+                },
+                |_, _| true,
+            );
+            expected.extend(o);
+            expected_lse.extend(l);
+        }
+    }
+    let bound = &limits["limits"]["128-bidirectional"];
+    let bounds = [
+        bound["output_max"].as_f64().context("output_max")?,
+        bound["output_rms"].as_f64().context("output_rms")?,
+        bound["lse_max"].as_f64().context("lse_max")?,
+        limits["limits"]["e256-unit"]["lse_max"]
+            .as_f64()
+            .context("lse_abs")?,
+    ];
+    let mut defects = 0;
+    let mut prior = [0.0; 4];
+    for video in [false, true] {
+        let mut op = case.binding(stream)?;
+        op.bind_bf16_windows(&offsets, video)?;
+        let symbol = op.windows.as_ref().context("missing windows")?.symbol;
+        ensure!(symbol == if video { VAE_D64_WMMA } else { VAE_D64_WINDOWS });
+        let mut eager = None;
+        for graph in [false, true] {
+            buffers.out = stream.clone_htod(&vec![bf16::NAN; rows * width + 8])?;
+            op.lse = stream.clone_htod(&vec![f32::NAN; rows * 32 + 8])?;
+            if graph {
+                let capture = stream.begin_capture()?;
+                case.run(&mut op, &mut buffers)?;
+                capture.finish()?.launch()?;
+            } else {
+                case.run(&mut op, &mut buffers)?;
+            }
+            let o = stream.clone_dtoh(&buffers.out)?;
+            let l = stream.clone_dtoh(&op.lse)?;
+            ensure!(
+                o[..rows * width].iter().all(|x| x.is_finite())
+                    && l[..rows * 32].iter().all(|x| x.is_finite())
+                    && o[rows * width..]
+                        .iter()
+                        .all(|x| x.to_bits() == bf16::NAN.to_bits())
+                    && l[rows * 32..]
+                        .iter()
+                        .all(|x| x.to_bits() == f32::NAN.to_bits()),
+                "RUNNER_FAIL video window nonfinite or guard"
+            );
+            if graph {
+                let (old_o, old_l): (Vec<bf16>, Vec<f32>) =
+                    eager.take().context("missing eager")?;
+                ensure!(
+                    o.iter().zip(old_o).all(|(a, b)| a.to_bits() == b.to_bits())
+                        && l.iter().zip(old_l).all(|(a, b)| a.to_bits() == b.to_bits()),
+                    "video graph mismatch"
+                );
+                continue;
+            }
+            let mut output = Vec::new();
+            let mut lse = Vec::new();
+            for &(r, base, stride) in &samples {
+                output.extend(o[r * width..(r + 1) * width].iter().map(|x| x.to_f64()));
+                lse.extend((0..32).map(|h| f64::from(l[base + h * stride])));
+            }
+            let (max, rms) = errors(&output, &expected, false)?;
+            let err = [
+                max,
+                rms,
+                errors(&lse, &expected_lse, true)?.0,
+                errors(&lse, &expected_lse, false)?.0,
+            ];
+            let bad = (0..4).any(|i| err[i] > bounds[i] || (video && err[i] > 2.0 * prior[i]));
+            println!(
+                "VIDEO_WINDOW symbol={symbol} lengths={lengths:?} rows={} metrics={err:?} bounds={bounds:?} defect={bad}",
+                samples.len()
+            );
+            defects += usize::from(bad);
+            prior = err;
+            eager = Some((o, l));
+        }
+        if video && lengths == [64, 64] {
+            op.bind_bf16_windows(&[0, 128], true)?;
+            case.run(&mut op, &mut buffers)?;
+            let wrong = stream.clone_dtoh(&buffers.out)?;
+            let (max, _) = errors(
+                &wrong[..rows * width]
+                    .iter()
+                    .map(|x| x.to_f64())
+                    .collect::<Vec<_>>(),
+                &expected,
+                false,
+            )?;
+            ensure!(max > bounds[0], "RUNNER_FAIL merged video window escaped");
+            println!("VIDEO_WINDOW_CONTROL merged_max={max} detected=true");
+        }
+    }
+    Ok(defects)
+}
+
+#[cfg(feature = "rocm")]
 #[test]
 #[ignore = "authorized HIP window; Flash D128 (64,8)/(56,56), D64 and disjoint windows"]
 fn rocm_flash_attention_gpu() -> Result<()> {
@@ -2274,6 +2429,14 @@ fn rocm_flash_attention_gpu() -> Result<()> {
     let ctx = crate::backend::gpu::cubin::test_context(0)?;
     let stream = ctx.new_stream()?;
     let mut defects = bf16_disjoint_windows(&stream, &limits)?;
+    for lengths in [
+        vec![64, 64],
+        vec![17, 19],
+        vec![1, 64, 65, 72, 73, 1797],
+        vec![1797; 28],
+    ] {
+        defects += video_window_errors(&stream, &lengths, &limits)?;
+    }
     let cases = [
         (
             "d128-gqa64-8-causal",

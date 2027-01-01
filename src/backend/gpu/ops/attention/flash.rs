@@ -149,6 +149,8 @@ struct Windows {
     count: u32,
     tiles: u32,
     shared: u32,
+    #[cfg(feature = "rocm")]
+    threads: u32,
 }
 
 #[repr(C)]
@@ -1030,7 +1032,9 @@ impl Flash {
         }
         #[cfg(feature = "rocm")]
         {
-            let _ = video;
+            if video {
+                return self.bind_windows(offsets, i32::MAX as u32, VAE_D64_WMMA, 128, 0);
+            }
             self.bind_windows(
                 offsets,
                 i32::MAX as u32,
@@ -1095,10 +1099,14 @@ impl Flash {
             .as_ref()
             .is_some_and(|w| w.symbol == name && w.shared == shared)
             && self.native.len() >= 2;
+        #[cfg(feature = "rocm")]
+        let threads = if name == VAE_D64_WMMA { 256 } else { 128 };
+        #[cfg(feature = "cuda")]
+        let threads = 128;
         if !already_bound {
             let function = self.modules.bind_native(name)?;
             let set_dynamic = shared > self.shared;
-            let active = check_native_function(ctx, &function, name, 128, shared, set_dynamic)?;
+            let active = check_native_function(ctx, &function, name, threads, shared, set_dynamic)?;
             #[cfg(feature = "cuda")]
             if name == VAE_D64_SINGLE_PV || name == VAE_D64_SINGLE_PV_Q128 {
                 let residual = self.modules.bind_native(VAE_D64_WINDOWS)?;
@@ -1133,6 +1141,8 @@ impl Flash {
             count,
             tiles,
             shared,
+            #[cfg(feature = "rocm")]
+            threads,
         }));
         Ok(())
     }
@@ -1783,7 +1793,10 @@ impl Flash {
                         .arg(&windows.count);
                     launch.launch(LaunchConfig {
                         grid_dim: (windows.tiles, shape.q_heads as u32, windows.count),
+                        #[cfg(feature = "cuda")]
                         block_dim: (128, 1, 1),
+                        #[cfg(feature = "rocm")]
+                        block_dim: (windows.threads, 1, 1),
                         shared_mem_bytes: windows.shared,
                     })?;
                     return Ok(());
@@ -1980,6 +1993,8 @@ pub(crate) const IMAGE_D128_SINGLE_PV: &str = "attention_prefill_d128_bidirectio
 pub(crate) const CONDITIONER_D128: &str = "attention_prefill_d128";
 #[cfg(any(test, feature = "cuda", feature = "rocm"))]
 pub(crate) const VAE_D64_WINDOWS: &str = "attention_prefill_d64_bidirectional_windows";
+#[cfg(feature = "rocm")]
+const VAE_D64_WMMA: &str = "attention_prefill_d64_bidirectional_windows_wmma";
 #[cfg(feature = "cuda")]
 pub(crate) const VAE_D64_SINGLE_PV: &str = "attention_prefill_d64_bidirectional_windows_single_pv";
 #[cfg(feature = "cuda")]

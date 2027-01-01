@@ -1455,7 +1455,7 @@ __device__ __forceinline__ B pack_p_t_from_u32(const uint32_t my4[4], int half) 
 
 template <int D = 128, bool PEAK_LN2 = true, int BQ = 64>
 __device__ __forceinline__ void store_output_t_via_qs(
-    unsigned short* qs, const A output_t[8], float peak, float denom,
+    unsigned short* qs, const A* output_t, float peak, float denom,
     const Problem& p, uint32_t head, uint32_t query_base, int q_slab,
     int half, int col4, int tid, bool active_writer, int d_slice = 0) {
   constexpr int VECS = D / 8;
@@ -1469,7 +1469,7 @@ __device__ __forceinline__ void store_output_t_via_qs(
     }
     const float inv_d = denom > 0.0f ? (1.0f / denom) : 0.0f;
 #pragma unroll
-    for (int panel = 0; panel < 8; ++panel) {
+    for (int panel = 0; panel < (D == 64 ? 4 : 8); ++panel) {
       uint32_t p4[4];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
@@ -1515,30 +1515,36 @@ __device__ __forceinline__ void store_output_t_via_qs(
   }
 }
 
-__device__ void run_d128_bidir_single_pv(Problem p, uint32_t keys) {
+// D64 assigns all eight waves to Q. D128 splits K across pairs of waves.
+template <int D>
+__device__ void run_bidir_wmma(Problem p, uint32_t keys, float scale) {
   if (p.position) {
     const int start = *p.position;
     if (start < 0) __trap();
     p.start = min(static_cast<uint32_t>(start), p.start);
   }
-  constexpr int D = 128;
-  constexpr int BQ = 64;
+  constexpr int SPLITS = D / 64;
+  constexpr int BQ = 128 / SPLITS;
   constexpr int BK = 32;
-  constexpr float SCALE_L2 = SCALE * FD_LOG2_E;
+  constexpr int VECS = D / 8;
+  constexpr int LOADS = SPLITS * BK * VECS / 256;
+  const float scale_l2 = D == 64 ? scale * FD_LOG2_E : SCALE * FD_LOG2_E;
   const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
-  const int q_slab = wave >> 1, k_half = wave & 1;
+  const int q_slab = wave / SPLITS, k_half = wave % SPLITS;
   const int half = lane >> 4, col4 = lane & 15;
   const uint32_t head = blockIdx.y, kv_head = head / p.group;
   const uint32_t query_base = blockIdx.x * BQ;
   const uint32_t expected_x = (p.rows + BQ - 1) / BQ;
   if (blockDim.x != 256 || blockDim.y != 1 || blockDim.z != 1 ||
-      gridDim.x != expected_x || gridDim.y != p.q_heads || gridDim.z != 1 ||
+      (D == 64 ? gridDim.x < expected_x : gridDim.x != expected_x) ||
+      gridDim.y != p.q_heads || (D == 128 && gridDim.z != 1) ||
       p.group == 0 || p.rows == 0 || p.start > p.capacity || keys > p.capacity) {
     __trap();
   }
   __shared__ __align__(16) unsigned short qs[BQ * D];
   __shared__ __align__(16) unsigned short kv_all[2 * BK * D];
   unsigned short* kv = kv_all + k_half * (BK * D);
+  unsigned short* vt = D == 64 ? kv_all + BK * D : kv;
   const auto* q_u16 = reinterpret_cast<const unsigned short*>(p.q);
   const auto* k_u16 = reinterpret_cast<const unsigned short*>(p.k);
   const auto* v_u16 = reinterpret_cast<const unsigned short*>(p.v);
@@ -1547,8 +1553,8 @@ __device__ void run_d128_bidir_single_pv(Problem p, uint32_t keys) {
   const bool v_aligned = (reinterpret_cast<uintptr_t>(v_u16) & 15) == 0;
 
   for (int vec = tid; vec < BQ * (D / 8); vec += 256) {
-    const int r = vec >> 4;
-    const int c8 = vec & 15;
+    const int r = vec / VECS;
+    const int c8 = vec % VECS;
     const uint32_t row = query_base + r;
     *reinterpret_cast<uint4*>(qs + r * D + swz8(r, c8) * 8) = row < p.rows
         ? load_bf16_vec8(q_u16 + (size_t)row * p.q_stride + head * D + c8 * 8, q_aligned)
@@ -1560,10 +1566,10 @@ __device__ void run_d128_bidir_single_pv(Problem p, uint32_t keys) {
 
   if (keys > 0) {
 #pragma unroll
-    for (int s = 0; s < 4; ++s) {
+    for (int s = 0; s < LOADS; ++s) {
       const int vec = tid + s * 256;
-      const int r = vec >> 4;
-      const int c8 = vec & 15;
+      const int r = vec / VECS;
+      const int c8 = vec % VECS;
       const int kh = r >> 5;
       const int kr = r & 31;
       *reinterpret_cast<uint4*>(kv_all + kh * (BK * D) + kr * D + swz8(kr, c8) * 8) =
@@ -1580,31 +1586,31 @@ __device__ void run_d128_bidir_single_pv(Problem p, uint32_t keys) {
   const int vc8 = lane & 7;
   const int vr_lo = lane >> 3;
   const int vk_off = q_slab * 8;
-  const unsigned short* kv_pv_base = kv + col4 * BK;
+  const unsigned short* kv_pv_base = vt + col4 * BK;
   const int vc8_32 = ((col4 >> 1) & 3) ^ ((col4 >> 3) & 3);
 
-  for (uint32_t outer = 0; outer < keys; outer += 64) {
-    const uint32_t base = outer + k_half * 32;
+  for (uint32_t outer = 0; outer < keys; outer += SPLITS * BK) {
+    const uint32_t base = outer + k_half * BK;
     const uint32_t vk0 = base + vk_off + vr_lo;
     const uint32_t vk1 = vk0 + 4;
-    const uint4 v0_lo = vk0 < keys
+    const uint4 v0_lo = (D == 128 || q_slab < 4) && vk0 < keys
         ? load_bf16_vec8(v_u16 + ((size_t)kv_head * p.capacity + vk0) * D + vc8 * 8, v_aligned)
         : make_uint4(0, 0, 0, 0);
-    const uint4 v1_lo = vk1 < keys
+    const uint4 v1_lo = (D == 128 || q_slab < 4) && vk1 < keys
         ? load_bf16_vec8(v_u16 + ((size_t)kv_head * p.capacity + vk1) * D + vc8 * 8, v_aligned)
         : make_uint4(0, 0, 0, 0);
-    const uint4 v0_hi = vk0 < keys
+    const uint4 v0_hi = D == 128 && vk0 < keys
         ? load_bf16_vec8(v_u16 + ((size_t)kv_head * p.capacity + vk0) * D + 64 + vc8 * 8, v_aligned)
         : make_uint4(0, 0, 0, 0);
-    const uint4 v1_hi = vk1 < keys
+    const uint4 v1_hi = D == 128 && vk1 < keys
         ? load_bf16_vec8(v_u16 + ((size_t)kv_head * p.capacity + vk1) * D + 64 + vc8 * 8, v_aligned)
         : make_uint4(0, 0, 0, 0);
 
-    uint32_t pt_half[2][4] = {};
+    uint32_t pt_hi[2][4] = {}, pt_lo[2][4] = {};
     if (base < keys) {
       A scores_t[2] = {};
 #pragma nounroll
-      for (int pg = 0; pg < 4; ++pg) {
+      for (int pg = 0; pg < D / 32; ++pg) {
 #pragma unroll
         for (int sub = 0; sub < 2; ++sub) {
           const int part = 2 * pg + sub;
@@ -1632,7 +1638,7 @@ __device__ void run_d128_bidir_single_pv(Problem p, uint32_t keys) {
 #pragma unroll
         for (int g = 0; g < 8; ++g) {
           const uint32_t k_idx = base + tile * 16 + 2 * g + half;
-          const float sv = (row_ok && k_idx < keys) ? scores_t[tile][g] * SCALE_L2 : -INFINITY;
+          const float sv = (row_ok && k_idx < keys) ? scores_t[tile][g] * scale_l2 : -INFINITY;
           scores_t[tile][g] = sv;
           rmax = fmaxf(rmax, sv);
         }
@@ -1642,7 +1648,7 @@ __device__ void run_d128_bidir_single_pv(Problem p, uint32_t keys) {
       const bool finite_next = isfinite(next);
       const float rescale = finite_next ? fd_exp2f(peak - next) : 0.0f;
 #pragma unroll
-      for (int panel = 0; panel < 8; ++panel) {
+      for (int panel = 0; panel < (D == 64 ? 4 : 8); ++panel) {
 #pragma unroll
         for (int g = 0; g < 8; ++g) {
           output_t[panel][g] *= rescale;
@@ -1667,8 +1673,14 @@ __device__ void run_d128_bidir_single_pv(Problem p, uint32_t keys) {
           }
           const bf16 b0 = __float2bfloat16(w0);
           const bf16 b1 = __float2bfloat16(w1);
-          pt_half[tile][j] = static_cast<uint32_t>(reinterpret_cast<const unsigned short&>(b0))
+          pt_hi[tile][j] = static_cast<uint32_t>(reinterpret_cast<const unsigned short&>(b0))
               | (static_cast<uint32_t>(reinterpret_cast<const unsigned short&>(b1)) << 16);
+          if constexpr (D == 64) {
+            const bf16 l0 = __float2bfloat16(w0 - __bfloat162float(b0));
+            const bf16 l1 = __float2bfloat16(w1 - __bfloat162float(b1));
+            pt_lo[tile][j] = static_cast<uint32_t>(reinterpret_cast<const unsigned short&>(l0))
+                | (static_cast<uint32_t>(reinterpret_cast<const unsigned short&>(l1)) << 16);
+          }
         }
       }
       const float os = __shfl_xor_sync(FF_WARP_MASK, lsum, 16);
@@ -1685,20 +1697,20 @@ __device__ void run_d128_bidir_single_pv(Problem p, uint32_t keys) {
       peak = next;
     }
 
-    __syncthreads();
-    transpose_store_v8x32(kv, v0_lo, v1_lo, vk_off, 0, lane);
-    transpose_store_v8x32(kv, v0_hi, v1_hi, vk_off, 64, lane);
+    if constexpr (D == 128) __syncthreads();
+    if (D == 128 || q_slab < 4) transpose_store_v8x32(vt, v0_lo, v1_lo, vk_off, 0, lane);
+    if constexpr (D == 128) transpose_store_v8x32(vt, v0_hi, v1_hi, vk_off, 64, lane);
     __syncthreads();
 
-    const bool has_next = outer + 64 < keys;
-    uint4 k_pref[4];
+    const bool has_next = outer + SPLITS * BK < keys;
+    uint4 k_pref[LOADS];
     if (has_next) {
-      const uint32_t next_outer = outer + 64;
+      const uint32_t next_outer = outer + SPLITS * BK;
 #pragma unroll
-      for (int s = 0; s < 4; ++s) {
+      for (int s = 0; s < LOADS; ++s) {
         const int vec = tid + s * 256;
-        const uint32_t key = next_outer + (vec >> 4);
-        const int c8 = vec & 15;
+        const uint32_t key = next_outer + (vec / VECS);
+        const int c8 = vec % VECS;
         k_pref[s] = key < keys
             ? load_bf16_vec8(k_u16 + ((size_t)kv_head * p.capacity + key) * D + c8 * 8, k_aligned)
             : make_uint4(0, 0, 0, 0);
@@ -1708,9 +1720,11 @@ __device__ void run_d128_bidir_single_pv(Problem p, uint32_t keys) {
     if (base < keys) {
 #pragma nounroll
       for (int tile = 0; tile < 2; ++tile) {
-        const B p_t = pack_p_t_from_u32(pt_half[tile], half);
+        const B p_t = pack_p_t_from_u32(pt_hi[tile], half);
+        B p_tl;
+        if constexpr (D == 64) p_tl = pack_p_t_from_u32(pt_lo[tile], half);
 #pragma unroll
-        for (int panel = 0; panel < 8; ++panel) {
+        for (int panel = 0; panel < (D == 64 ? 4 : 8); ++panel) {
           const int swz_d = vc8_32 ^ ((panel * 2) & 3);
           const unsigned short* vp = kv_pv_base + panel * (16 * BK);
           const uint4 vlo = *reinterpret_cast<const uint4*>(vp + ((tile * 2) ^ swz_d) * 8);
@@ -1719,17 +1733,19 @@ __device__ void run_d128_bidir_single_pv(Problem p, uint32_t keys) {
           __builtin_memcpy(&value, &vlo, 16);
           __builtin_memcpy(reinterpret_cast<char*>(&value) + 16, &vhi, 16);
           output_t[panel] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(value, p_t, output_t[panel]);
+          if constexpr (D == 64)
+            output_t[panel] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(value, p_tl, output_t[panel]);
         }
       }
     }
 
     if (has_next) {
-      __syncthreads();
+      if constexpr (D == 128) __syncthreads();
 #pragma unroll
-      for (int s = 0; s < 4; ++s) {
+      for (int s = 0; s < LOADS; ++s) {
         const int vec = tid + s * 256;
-        const int r = vec >> 4;
-        const int c8 = vec & 15;
+        const int r = vec / VECS;
+        const int c8 = vec % VECS;
         const int kh = r >> 5;
         const int kr = r & 31;
         *reinterpret_cast<uint4*>(kv_all + kh * (BK * D) + kr * D + swz8(kr, c8) * 8) = k_pref[s];
@@ -1739,6 +1755,10 @@ __device__ void run_d128_bidir_single_pv(Problem p, uint32_t keys) {
   }
 
   __syncthreads();
+  if constexpr (D == 64) {
+    store_output_t_via_qs<D, true, BQ>(qs, output_t, peak, denom, p, head, query_base, q_slab, half, col4, tid, true);
+    return;
+  }
   float* ep_out = reinterpret_cast<float*>(qs);
   float2* ep_pd = reinterpret_cast<float2*>(kv_all);
   if (k_half == 1 && half == 0) {
@@ -2262,7 +2282,8 @@ extern "C" __global__ void attention_merge_d512(prefill::Problem p, const float*
 extern "C" __global__ void attention_prefill_d64_bidirectional(prefill::Problem p, uint32_t keys, float scale) {
   prefill::run<64, 1, true>(p, keys, scale);
 }
-extern "C" __global__ void attention_prefill_d64_bidirectional_windows(
+template <bool WMMA>
+__device__ __forceinline__ void d64_windows(
     prefill::Problem p, uint32_t keys, float scale, const uint32_t* offsets, uint32_t windows) {
   const uint32_t window = blockIdx.z;
   if (!offsets || windows == 0 || gridDim.z != windows || gridDim.y != p.q_heads || keys != p.rows) {
@@ -2270,7 +2291,7 @@ extern "C" __global__ void attention_prefill_d64_bidirectional_windows(
   }
   const uint32_t first = offsets[window];
   const uint32_t end = offsets[window + 1];
-  if (first >= end || end > p.rows) {
+  if (first >= end || end > p.rows || end > p.capacity) {
     __trap();
   }
   p.q += (size_t)first * p.q_stride;
@@ -2280,10 +2301,19 @@ extern "C" __global__ void attention_prefill_d64_bidirectional_windows(
   p.lse += (size_t)first * p.q_heads;
   p.rows = end - first;
   p.start = 0;
-  if (blockIdx.x * 16 >= p.rows) {
+  if (blockIdx.x * (WMMA ? 128 : 16) >= p.rows) {
     return;
   }
-  prefill::run<64, 1, true, false, true>(p, p.rows, scale);
+  if constexpr (WMMA) prefill::run_bidir_wmma<64>(p, p.rows, scale);
+  else prefill::run<64, 1, true, false, true>(p, p.rows, scale);
+}
+extern "C" __global__ void attention_prefill_d64_bidirectional_windows(
+    prefill::Problem p, uint32_t keys, float scale, const uint32_t* offsets, uint32_t windows) {
+  d64_windows<false>(p, keys, scale, offsets, windows);
+}
+extern "C" __global__ __launch_bounds__(256, 2) void attention_prefill_d64_bidirectional_windows_wmma(
+    prefill::Problem p, uint32_t keys, float scale, const uint32_t* offsets, uint32_t windows) {
+  d64_windows<true>(p, keys, scale, offsets, windows);
 }
 extern "C" __global__ void attention_prefill_d96_bidirectional_f16(prefill::ProblemF16 p, uint32_t keys, float scale) { prefill::run<96,1,true>(p,keys,scale); }
 extern "C" __global__ void attention_prefill_d64_bidirectional_f16(prefill::ProblemF16 p, uint32_t keys, float scale) { prefill::run<64,1,true>(p,keys,scale); }
@@ -2291,7 +2321,7 @@ extern "C" __global__ void attention_prefill_d64_bidirectional_f16(prefill::Prob
 extern "C" __global__ void attention_prefill_d16_bidirectional_f16(prefill::ProblemF16 p, uint32_t keys, float scale) { prefill::run<64,1,true,false,false,__half,16>(p,keys,scale); }
 extern "C" __global__ void attention_prefill_d128(prefill::Problem p) { prefill::run<128,0>(p,0); }
 extern "C" __global__ void attention_prefill_d128_bidirectional(prefill::Problem p, uint32_t keys) { prefill::run<128,1>(p,keys); }
-extern "C" __global__ __launch_bounds__(256, 2) void attention_prefill_d128_bidirectional_single_pv(prefill::Problem p, uint32_t keys) { prefill::run_d128_bidir_single_pv(p,keys); }
+extern "C" __global__ __launch_bounds__(256, 2) void attention_prefill_d128_bidirectional_single_pv(prefill::Problem p, uint32_t keys) { prefill::run_bidir_wmma<128>(p, keys, SCALE); }
 extern "C" __global__ __launch_bounds__(256, 1) void attention_prefill_d256_bidirectional(prefill::Problem p, uint32_t keys) { prefill::run_d256_wmma<1,false>(p,keys,0.0625f,0,0); }
 extern "C" __global__ __launch_bounds__(256, 1) void attention_prefill_d256_scored(prefill::Problem p, float scale) { prefill::run_d256_wmma<0,true>(p,0,scale,0,0); }
 extern "C" __global__ __launch_bounds__(256, 1) void attention_prefill_d256_bidirectional_scored(prefill::Problem p, uint32_t keys, float scale) { prefill::run_d256_wmma<1,true>(p,keys,scale,0,0); }
