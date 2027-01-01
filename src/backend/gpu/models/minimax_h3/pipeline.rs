@@ -590,7 +590,13 @@ fn decode<const SERIAL: bool>(
         parent_budget.release_host(hoist_bytes)?;
     }
     let work_before = video_budget.device_remaining;
-    let mut work = decoder.work(device, &tiles, (latent_frames, lh, lw), &mut video_budget)?;
+    let mut work = decoder.work(
+        device,
+        blas,
+        &tiles,
+        (latent_frames, lh, lw),
+        &mut video_budget,
+    )?;
     let work_charged = work_before - video_budget.device_remaining;
     #[cfg(test)]
     if SERIAL {

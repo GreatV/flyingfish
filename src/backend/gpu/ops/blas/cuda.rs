@@ -1927,6 +1927,14 @@ impl Blas {
         self.half_dtype == sys::cudaDataType_t::CUDA_R_16BF
     }
 
+    pub(crate) fn pad_ffn_input(&self, _output: usize, _input: usize) -> bool {
+        false
+    }
+
+    pub(crate) fn pad_biased_input(&self, _input: usize) -> bool {
+        false
+    }
+
     /// `None` when `algo` builds for rows 1 and `shape.rows` within the probe's workspace limit, builds for both
     /// probe row counts within its probe limit, and matches the row-invariance probe; otherwise the reason it was
     /// rejected.

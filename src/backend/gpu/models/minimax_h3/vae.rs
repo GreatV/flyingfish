@@ -119,6 +119,8 @@ struct VaeKernels {
     residual_rms: CudaFunction,
     patches: CudaFunction,
     swiglu: CudaFunction,
+    #[cfg(feature = "rocm")]
+    swiglu_padded: CudaFunction,
     vision: Arc<CudaModule>,
     common: Arc<CudaModule>,
     act: Arc<CudaModule>,
@@ -306,6 +308,45 @@ pub(crate) struct LatentVideo<'a> {
     pub width: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::backend::gpu::models::minimax_h3) struct TilePad {
+    pub(in crate::backend::gpu::models::minimax_h3) ffn_down: bool,
+    pub(in crate::backend::gpu::models::minimax_h3) norm_2d: bool,
+}
+
+impl TilePad {
+    pub(in crate::backend::gpu::models::minimax_h3) const NONE: Self = Self {
+        ffn_down: false,
+        norm_2d: false,
+    };
+
+    pub(in crate::backend::gpu::models::minimax_h3) fn derive(
+        spec: &VaeSpec,
+        shape: (usize, usize, usize),
+        (batch, slots, page, rgb_bytes): (usize, usize, usize, usize),
+        budget: usize,
+        (can_pad_dim, can_pad_ffn): (bool, bool),
+    ) -> Result<(Self, &'static str)> {
+        let norm_2d = can_pad_dim && spec.dim + 128 <= spec.ffn;
+        let base = Self {
+            ffn_down: false,
+            norm_2d,
+        };
+        if !can_pad_ffn {
+            return Ok((base, if norm_2d { "padded" } else { "ineligible" }));
+        }
+        let full = Self {
+            ffn_down: true,
+            norm_2d,
+        };
+        if TileWork::charged_bytes(spec, shape, batch, slots, page, rgb_bytes, full)? <= budget {
+            Ok((full, "padded"))
+        } else {
+            Ok((base, "budget_insufficient"))
+        }
+    }
+}
+
 pub(crate) struct TileWork {
     rope: CudaSlice<f32>,
     x: CudaSlice<f32>,
@@ -327,6 +368,7 @@ pub(crate) struct TileWork {
     patches: usize,
     tokens: usize,
     batch: usize,
+    pad: TilePad,
     spec: VaeSpec,
 }
 
@@ -337,7 +379,7 @@ impl TileWork {
         batch: usize,
         slots: usize,
     ) -> Result<usize> {
-        Self::charged_bytes(spec, shape, batch, slots, 1, 0)
+        Self::charged_bytes(spec, shape, batch, slots, 1, 0, TilePad::NONE)
     }
 
     pub(super) fn charged_bytes(
@@ -347,6 +389,7 @@ impl TileWork {
         slots: usize,
         page: usize,
         rgb_bytes: usize,
+        pad: TilePad,
     ) -> Result<usize> {
         ensure!(page > 0, "invalid video allocation page");
         ensure!(batch > 0 && batch <= slots, "invalid video tile batch");
@@ -364,6 +407,7 @@ impl TileWork {
         let rows = batch as u128 * t;
         let dim = rows * spec.dim as u128;
         let ffn = rows * spec.ffn as u128;
+        let gated = rows * (spec.ffn as u128 + 128 * u128::from(pad.ffn_down));
         let latent = 2 * batch as u128 * p * spec.latent_channels as u128;
         let charge = |n: u128| n.div_ceil(page as u128) * page as u128;
         let attention = [batch, slots % batch]
@@ -376,7 +420,7 @@ impl TileWork {
                 + charge(4 * dim)
                 + 6 * charge(2 * dim)
                 + charge((4 * ffn).max(2 * rgb_bytes.div_ceil(2) as u128))
-                + charge(2 * ffn)
+                + charge(2 * gated)
                 + 2 * charge(latent)
                 + charge(2 * rows * spec.patch_width() as u128)
                 + attention,
@@ -387,13 +431,14 @@ impl TileWork {
         Self::batch_bytes(spec, shape, 1, 1).expect("validated video tile extent")
     }
 
+    #[cfg(test)]
     pub(crate) fn new(
         s: &Arc<CudaStream>,
         spec: &VaeSpec,
         shape: (usize, usize, usize),
         (batch, slots): (usize, usize),
     ) -> Result<Self> {
-        Self::with_output(s, spec, shape, (batch, slots), (3, 0))
+        Self::with_output(s, spec, shape, (batch, slots), (3, 0), TilePad::NONE)
     }
 
     pub(super) fn with_output(
@@ -402,13 +447,19 @@ impl TileWork {
         shape: (usize, usize, usize),
         (batch, slots): (usize, usize),
         (axes, rgb_bytes): (usize, usize),
+        pad: TilePad,
     ) -> Result<Self> {
-        let bytes = Self::charged_bytes(spec, shape, batch, slots, 1, rgb_bytes)?;
+        ensure!(
+            !pad.norm_2d || spec.dim + 128 <= spec.ffn,
+            "padded video norm exceeds gated scratch"
+        );
+        let bytes = Self::charged_bytes(spec, shape, batch, slots, 1, rgb_bytes, pad)?;
         let (frames, height, width) = shape;
         let patches = frames * height * width;
         let tokens = patches + spec.registers + 1;
         let rows = batch * tokens;
         let n = rows * spec.dim;
+        let gated_stride = spec.ffn + 128 * usize::from(pad.ffn_down);
         let latent = batch * patches * spec.latent_channels;
         let alloc = |elements| unsafe { s.alloc::<bf16>(elements) };
         let mut attention = Vec::with_capacity(2);
@@ -440,7 +491,7 @@ impl TileWork {
             v: alloc(n)?,
             attn: alloc(n)?,
             ff: alloc((rows * 2 * spec.ffn).max(rgb_bytes.div_ceil(2)))?,
-            gated: alloc(rows * spec.ffn)?,
+            gated: alloc(rows * gated_stride)?,
             latent: alloc(latent)?,
             latent_q: alloc(latent)?,
             patch_rows: alloc(rows * spec.patch_width())?,
@@ -451,6 +502,7 @@ impl TileWork {
             patches,
             tokens,
             batch,
+            pad,
             spec: spec.clone(),
         };
         ensure!(

@@ -219,6 +219,7 @@ fn video_decoder_longest_capacity_gpu() -> Result<()> {
                 decoder.prefix_only = true;
                 let mut work = decoder.work(
                     &d,
+                    &blas,
                     &tiles,
                     (latent_frames, height / r, width / r),
                     &mut budget,
@@ -227,7 +228,15 @@ fn video_decoder_longest_capacity_gpu() -> Result<()> {
                 decoder.proj_in.bind(&mut blas, work.patches)?;
                 ensure!(
                     work.allocated_bytes()
-                        == TileWork::batch_bytes(&spec, tile, work.batch, tiles.count())?,
+                        == TileWork::charged_bytes(
+                            &spec,
+                            tile,
+                            work.batch,
+                            tiles.count(),
+                            1,
+                            0,
+                            work.pad,
+                        )?,
                     "RUNNER_FAIL capacity workspace count"
                 );
                 let mut input: Vec<_> = (0..count)
@@ -2346,6 +2355,174 @@ fn video_decoder_group_invariance_gpu() -> Result<()> {
         defects == 0,
         "DEFECT video decoder group mismatches {defects}"
     );
+    Ok(())
+}
+
+#[cfg(feature = "rocm")]
+#[test]
+#[ignore = "HIP GPU; FF_MODEL, video VAE pitched FFN down + 2D-staged norm parity"]
+fn video_vae_pad_invariance_gpu() -> Result<()> {
+    use crate::backend::gpu::models::minimax_h3::Placement;
+    use crate::backend::gpu::models::minimax_h3::vae::TilePad;
+
+    crate::test_support::gpu_window("GPU window required")?;
+    let model = path("FF_MODEL")?;
+    let spec = VaeSpec::read(&model)?;
+    let component = model.join("vae");
+    let manifest = MappedCheckpoint::open_component(&component, "diffusion_pytorch_model")?
+        .minimax_h3_vae_manifest(&spec)?;
+    let tiles = VaeTiles::released(&spec, 768, 1344)?;
+    let shape = (
+        spec.chunk_latents() + spec.overlap_latents(),
+        tiles.height / spec.spatial_ratio,
+        tiles.width / spec.spatial_ratio,
+    );
+    let d = Device::new(0)?;
+    let s = &d.stream;
+    let cap = VideoDecoder::work_batch_cap(&d, &spec, shape, tiles.count())?;
+    ensure!(
+        cap == 28 && cap == tiles.count(),
+        "RUNNER_FAIL expected 28 tiles"
+    );
+    let pad_both = TilePad {
+        ffn_down: true,
+        norm_2d: true,
+    };
+    let future = TileWork::charged_bytes(&spec, shape, cap, cap, 1, 0, pad_both)?
+        + decode_bytes(&spec, &tiles)?;
+    let mut budget = H3Budget::sample(&d)?;
+    let decoder = VideoDecoder::new(
+        &d,
+        &spec,
+        &component,
+        &manifest,
+        (future, Placement::Derived),
+        None,
+        &mut budget,
+    )?;
+    let blas_probe = Blas::new(Arc::clone(s))?;
+    if s.context().architecture() == "gfx1151" {
+        ensure!(
+            blas_probe.pad_biased_input(spec.dim) && blas_probe.pad_biased_input(spec.ffn),
+            "RUNNER_FAIL gfx1151 must support biased 4K row pad"
+        );
+        let mut work_budget = H3Budget::sample(&d)?;
+        let derived = decoder.work(
+            &d,
+            &blas_probe,
+            &tiles,
+            (
+                spec.chunk_latents() + spec.overlap_latents(),
+                768 / spec.spatial_ratio,
+                1344 / spec.spatial_ratio,
+            ),
+            &mut work_budget,
+        )?;
+        ensure!(
+            derived.pad == pad_both,
+            "DEFECT gfx1151 video decoder did not enable both pads: {:?}",
+            derived.pad
+        );
+    }
+    let mut reference = BTreeMap::new();
+    let mut defects = 0;
+    let cases = [
+        ("unpadded_b28", cap, TilePad::NONE),
+        ("padded_b28", cap, pad_both),
+        ("padded_b14", cap / 2, pad_both),
+    ];
+    for (label, batch, pad) in cases {
+        let mut blas = Blas::new(Arc::clone(s))?;
+        let mut work = TileWork::with_output(s, &spec, shape, (batch, cap), (3, 0), pad)?;
+        if batch == cap {
+            decoder.bind(&mut blas, &work)?;
+        } else {
+            decoder.bind_groups(&mut blas, &work, cap)?;
+        }
+        let pixels = work.pixels();
+        let mut raw = s.alloc_zeros::<bf16>(batch * pixels)?;
+        let words = work.patches * spec.latent_channels;
+        let mut input: Vec<_> = (0..batch * words)
+            .map(|i| bf16::from_f32((((i * 73 + 17) % 65521) as f32 - 32760.0) / 8192.0))
+            .collect();
+        let positions = [0, batch - 1, batch / 2];
+        for &tile in &positions[1..] {
+            input.copy_within(..words, tile * words);
+        }
+        s.memcpy_htod(&input, &mut work.latent)?;
+        s.memset_zeros(&mut raw)?;
+        let mut compare = |role: &str, tile: usize, values: Vec<f32>| -> Result<()> {
+            ensure!(
+                values.iter().all(|v| v.is_finite()) && values.iter().any(|&v| v != 0.0),
+                "RUNNER_FAIL invalid {role} at {label}/{tile}"
+            );
+            let bits: Vec<_> = values.into_iter().map(f32::to_bits).collect();
+            if pad == TilePad::NONE && tile == 0 {
+                ensure!(reference.insert(role.to_owned(), bits).is_none());
+            } else {
+                let expected = reference.get(role).context("missing unpadded tap")?;
+                ensure!(expected.len() == bits.len(), "RUNNER_FAIL {role} shape");
+                let diffs = bits.iter().zip(expected).filter(|(a, b)| a != b).count();
+                println!("VIDEO_PAD case={label} tile={tile} role={role} diffs={diffs}");
+                defects += usize::from(diffs != 0);
+            }
+            Ok(())
+        };
+        decoder.project_tiles(
+            (s, &blas),
+            &mut work,
+            batch,
+            (&raw, 0),
+            |role, (data, offset, rows, width)| {
+                for &tile in &positions {
+                    let first = offset + tile * rows * width;
+                    let range = first..first + rows * width;
+                    let values = match data {
+                        DecoderRows::Bf16(x) => s
+                            .clone_dtoh(&x.slice(range))?
+                            .into_iter()
+                            .map(bf16::to_f32)
+                            .collect(),
+                        DecoderRows::F32(x) => s.clone_dtoh(&x.slice(range))?,
+                    };
+                    compare(role, tile, values)?;
+                }
+                Ok(())
+            },
+        )?;
+        for &tile in &positions {
+            let output = s.clone_dtoh(&raw.slice(tile * pixels..(tile + 1) * pixels))?;
+            compare("raw", tile, output.into_iter().map(bf16::to_f32).collect())?;
+        }
+        if label == "padded_b28" {
+            let rows = batch * work.tokens;
+            let f = spec.ffn;
+            let bad = rows_view(&work.gated, s, 0, rows, f, f + 64)?;
+            let out = rows_view(&work.o, s, 0, rows, spec.dim, spec.dim)?;
+            ensure!(
+                decoder.blocks[0].ff_out.apply(&blas, bad, out).is_err(),
+                "DEFECT linear_biased accepted non-128 pitch"
+            );
+            let good_y = s.alloc_zeros::<bf16>(rows * spec.dim)?;
+            let wrong_y = s.alloc_zeros::<bf16>(rows * spec.dim)?;
+            decoder.blocks[0].ff_out.apply(
+                &blas,
+                rows_view(&work.gated, s, 0, rows, f, f + 128)?,
+                rows_view(&good_y, s, 0, rows, spec.dim, spec.dim)?,
+            )?;
+            decoder.blocks[0].ff_out.apply(
+                &blas,
+                rows_view(&work.gated, s, 0, rows, f, f)?,
+                rows_view(&wrong_y, s, 0, rows, spec.dim, spec.dim)?,
+            )?;
+            ensure!(
+                s.clone_dtoh(&good_y)? != s.clone_dtoh(&wrong_y)?,
+                "RUNNER_FAIL wrong-pitch negative control matched"
+            );
+            println!("VIDEO_PAD_NEG_CTRL bad_pitch_rejected=true wrong_pitch_detected=true");
+        }
+    }
+    ensure!(defects == 0, "DEFECT video VAE pad mismatches {defects}");
     Ok(())
 }
 

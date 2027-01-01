@@ -292,6 +292,7 @@ impl DecoderVisitCost {
                 slots,
                 page,
                 geometry.rgb_bytes,
+                super::super::vae::TilePad::NONE,
             )?;
             if charged > budget {
                 continue;
@@ -936,6 +937,7 @@ impl VideoSession {
             slots,
             page,
             decode_geometry.rgb_bytes,
+            super::super::vae::TilePad::NONE,
         )?;
         let audio_input = 4 * layout.audio_indices.len() * spec.audio_in_channels;
         let posterior = 4 * vae.latent_channels * geometry.latent_height * geometry.latent_width;
@@ -1005,6 +1007,10 @@ impl VideoSession {
         #[cfg(all(test, feature = "cuda"))]
         let mut reader_prices = None;
         let mut later = None;
+        let can_pad_vae = (
+            sample_blas.pad_biased_input(vae.dim),
+            sample_blas.pad_biased_input(vae.ffn),
+        );
         let mut transform = prepare_transformer(
             (&device, &mut sample_blas, &mut budget),
             (&transformer, lora, gguf),
@@ -1113,6 +1119,19 @@ impl VideoSession {
                         (supply_mapping, budget.unified_pool),
                     )?;
                 let decoder_visits = decode_geometry.chunks * slots.div_ceil(batch);
+                let stages_device: usize = priced.device_bytes.iter().sum();
+                let work_room = work_budget.min(
+                    stage_and_work
+                        .saturating_sub(supply_mapping)
+                        .saturating_sub(stages_device),
+                );
+                let (decoder_pad, decoder_pad_reason) = super::super::vae::TilePad::derive(
+                    &vae,
+                    decode_geometry.tile,
+                    (batch, slots, page, decode_geometry.rgb_bytes),
+                    work_room,
+                    can_pad_vae,
+                )?;
                 let bytes = TileWork::charged_bytes(
                     &vae,
                     decode_geometry.tile,
@@ -1120,6 +1139,7 @@ impl VideoSession {
                     slots,
                     1,
                     decode_geometry.rgb_bytes,
+                    decoder_pad,
                 )?;
                 let tile_charge = TileWork::charged_bytes(
                     &vae,
@@ -1128,6 +1148,7 @@ impl VideoSession {
                     slots,
                     page,
                     decode_geometry.rgb_bytes,
+                    decoder_pad,
                 )?;
                 let work = TileWork::with_output(
                     &device.stream,
@@ -1135,12 +1156,12 @@ impl VideoSession {
                     decode_geometry.tile,
                     (batch, slots),
                     (3, decode_geometry.rgb_bytes),
+                    decoder_pad,
                 )?;
                 // The supplies' mapping pages are device bytes the placement left room for: the budget
                 // holds them from here, so no later charge takes that room.
                 budget.charge_device_exact("video_supply_mapping", supply_mapping)?;
                 budget.charge_device_exact("video_decoder_work", tile_charge)?;
-                let stages_device: usize = priced.device_bytes.iter().sum();
                 budget.charge_device_exact(
                     "video_resident_stages",
                     fixed
@@ -1198,6 +1219,11 @@ impl VideoSession {
                     "decoder_preload_ring_bytes": if decoder.resident_bytes > 0 { decoder_preload_ring } else { 0 },
                     "keeps_decoder_preload_ring": keeps_preload_ring,
                     "decoder_group_prices": alternatives,
+                    "decoder_pad": {
+                        "ffn_down": decoder_pad.ffn_down,
+                        "norm_2d": decoder_pad.norm_2d,
+                        "reason": decoder_pad_reason,
+                    },
                     "decoder_launch_seconds": visit.launch_seconds, "decoder_handoff_seconds": visit.handoff_seconds,
                     "device_memory_bytes_per_second": device.info.memory_bytes_per_second,
                     "pcie_bytes_per_second": pcie, "disk_bytes_per_second": disk, "stage_read_bytes_per_second": rates.disk, "disk_probe_bytes": disk_probe_bytes,

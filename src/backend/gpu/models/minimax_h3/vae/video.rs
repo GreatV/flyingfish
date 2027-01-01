@@ -121,6 +121,8 @@ impl VideoDecoder {
                 residual_rms: vision.load_function("scaled_residual_rms_f32")?,
                 patches: vision.load_function("unpatchify_bf16")?,
                 swiglu: act.load_function("silu_mul")?,
+                #[cfg(feature = "rocm")]
+                swiglu_padded: act.load_function("silu_mul_pad128")?,
                 vision: vision_mod,
                 common: common_mod,
                 act: act_mod,
@@ -172,6 +174,7 @@ impl VideoDecoder {
     pub(crate) fn work(
         &self,
         d: &Device,
+        blas: &Blas,
         tiles: &VaeTiles,
         shape: (usize, usize, usize),
         budget: &mut super::super::H3Budget,
@@ -194,16 +197,29 @@ impl VideoDecoder {
             + 2 * spec.latent_channels * shape.0 * shape.1 * shape.2;
         let work_budget = budget.device_available_after("video_vae_work", mandatory)?;
         let cap = Self::work_batch_cap(d, spec, tile, tiles.count())?;
-        let (batch, bytes) = Self::work_batch(spec, tile, tiles.count(), cap, work_budget)?;
+        let (batch, base_bytes) = Self::work_batch(spec, tile, tiles.count(), cap, work_budget)?;
+        let (pad, pad_reason) = TilePad::derive(
+            spec,
+            tile,
+            (batch, tiles.count(), 1, 0),
+            work_budget,
+            (
+                blas.pad_biased_input(spec.dim),
+                blas.pad_biased_input(spec.ffn),
+            ),
+        )?;
+        let bytes = TileWork::charged_bytes(spec, tile, batch, tiles.count(), 1, 0, pad)?;
         budget.charge_device("video_vae_work", bytes)?;
         if crate::backend::diagnostics_enabled() {
             eprintln!(
                 "{}",
                 serde_json::json!({"video_vae_bf16_plan":{
-            "linear_batch":batch,"attention_batch":batch,"work_bytes":bytes,"future_bytes":mandatory,"budget":work_budget}})
+                    "linear_batch":batch,"attention_batch":batch,"work_bytes":bytes,"future_bytes":mandatory,"budget":work_budget,
+                    "pad_ffn_down":pad.ffn_down,"pad_norm_2d":pad.norm_2d,"pad_reason":pad_reason,
+                    "pad_delta_bytes":bytes.saturating_sub(base_bytes)}})
             );
         }
-        TileWork::new(&d.stream, spec, tile, (batch, tiles.count()))
+        TileWork::with_output(&d.stream, spec, tile, (batch, tiles.count()), (3, 0), pad)
     }
 
     pub(in crate::backend::gpu::models::minimax_h3) fn work_batch(
@@ -279,10 +295,10 @@ impl VideoDecoder {
 
     fn block(
         &self,
-        s: &Arc<CudaStream>,
-        blas: &Blas,
+        (s, blas): (&Arc<CudaStream>, &Blas),
         w: &mut TileWork,
         (layer, active): (usize, usize),
+        swiglu: &CudaFunction,
         #[cfg(test)] observe: &mut impl FnMut(&str, ImageRows<'_>) -> Result<()>,
     ) -> Result<()> {
         let b = &self.blocks[layer];
@@ -291,6 +307,26 @@ impl VideoDecoder {
         let dim = spec.dim;
         let n = rows * dim;
         let mat = |buffer| rows_view(buffer, s, 0, rows, dim, dim);
+        let stage_norm = |w: &TileWork| -> Result<Tensor<bf16, 2>> {
+            if w.pad.norm_2d {
+                #[cfg(feature = "rocm")]
+                {
+                    let stride = dim + 128;
+                    unsafe {
+                        s.copy_2d(
+                            pointer(&w.gated, s),
+                            pointer(&w.norm, s),
+                            (stride * 2, dim * 2),
+                            (dim * 2, rows),
+                        )?;
+                    }
+                    return rows_view(&w.gated, s, 0, rows, dim, stride);
+                }
+                #[cfg(not(feature = "rocm"))]
+                anyhow::bail!("padded video norm requires ROCm");
+            }
+            rows_view(&w.norm, s, 0, rows, dim, dim)
+        };
         let fp16 = self.kernels.fp16_store;
         let vision = Arc::clone(&self.kernels.vision);
         let act = Arc::clone(&self.kernels.act);
@@ -342,12 +378,9 @@ impl VideoDecoder {
         if layer == 0 {
             norm(b.norm1)?;
         }
+        let norm_in = stage_norm(w)?;
         for (j, linear) in [&b.q, &b.k, &b.v].into_iter().enumerate() {
-            linear.apply(
-                blas,
-                mat(&w.norm)?,
-                rows_view(&w.ff, s, j * n, rows, dim, dim)?,
-            )?;
+            linear.apply(blas, norm_in, rows_view(&w.ff, s, j * n, rows, dim, dim)?)?;
         }
         #[cfg(test)]
         if layer == 0 {
@@ -397,15 +430,16 @@ impl VideoDecoder {
         b.out.apply(blas, mat(&w.attn)?, mat(&w.o)?)?;
         residual_norm(b.scale1, b.norm2)?;
         let f = spec.ffn;
+        let ff_norm_in = stage_norm(w)?;
         b.ff_in.apply(
             blas,
-            mat(&w.norm)?,
+            ff_norm_in,
             rows_view(&w.ff, s, 0, rows, 2 * f, 2 * f)?,
         )?;
         let (gu, y) = (pointer(&w.ff, s), pointer(&w.gated, s));
         fp16_store(fp16, s, &act, "swiglu", || {
             unsafe {
-                s.launch_builder(&self.kernels.swiglu)
+                s.launch_builder(swiglu)
                     .arg(&gu)
                     .arg(&y)
                     .arg(&(rows as i32))
@@ -415,8 +449,18 @@ impl VideoDecoder {
             }
             Ok(())
         })?;
-        b.ff_out
-            .apply(blas, rows_view(&w.gated, s, 0, rows, f, f)?, mat(&w.o)?)?;
+        b.ff_out.apply(
+            blas,
+            rows_view(
+                &w.gated,
+                s,
+                0,
+                rows,
+                f,
+                f + 128 * usize::from(w.pad.ffn_down),
+            )?,
+            mat(&w.o)?,
+        )?;
         if let Some(next) = self.blocks.get(layer + 1) {
             residual_norm(b.scale2, next.norm1)
         } else {
@@ -521,15 +565,22 @@ impl VideoDecoder {
                 .arg(&(spec.dim as u32))
                 .launch(flat(rows * spec.dim))?;
         }
+        let swiglu = &self.kernels.swiglu;
+        #[cfg(feature = "rocm")]
+        let swiglu = if w.pad.ffn_down {
+            &self.kernels.swiglu_padded
+        } else {
+            swiglu
+        };
         for layer in 0..self.blocks.len() {
             if let Some(tier) = &self.tier {
                 tier.borrow_mut().ready()?.begin(layer, s)?;
             }
             self.block(
-                s,
-                blas,
+                (s, blas),
                 w,
                 (layer, active),
+                swiglu,
                 #[cfg(test)]
                 &mut observe,
             )?;

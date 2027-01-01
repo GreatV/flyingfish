@@ -2085,17 +2085,106 @@ fn video_placement_sizes_decoder_groups_from_remaining_memory() -> Result<()> {
     assert_eq!(select(one)?, (1, one));
     assert!(select(one - 1).is_err());
     let page = 2 << 20;
-    let full = TileWork::charged_bytes(&vae, decoder.tile, slots, slots, page, decoder.rgb_bytes)?;
+    let none = super::super::vae::TilePad::NONE;
+    let full = TileWork::charged_bytes(
+        &vae,
+        decoder.tile,
+        slots,
+        slots,
+        page,
+        decoder.rgb_bytes,
+        none,
+    )?;
     assert_eq!(
         full,
-        TileWork::charged_bytes(&vae, decoder.tile, slots, slots, page, 0)?
+        TileWork::charged_bytes(&vae, decoder.tile, slots, slots, page, 0, none)?
     );
     let ffn_bytes =
         4 * (decoder.tile.0 * decoder.tile.1 * decoder.tile.2 + vae.registers + 1) * vae.ffn;
     let odd_rgb = decoder.rgb_bytes + 1;
     assert_eq!(
-        TileWork::charged_bytes(&vae, decoder.tile, 1, slots, 1, odd_rgb)? - one,
+        TileWork::charged_bytes(&vae, decoder.tile, 1, slots, 1, odd_rgb, none)? - one,
         2 * odd_rgb.div_ceil(2) - ffn_bytes
+    );
+    let tokens = decoder.tile.0 * decoder.tile.1 * decoder.tile.2 + vae.registers + 1;
+    let pad_both = super::super::vae::TilePad {
+        ffn_down: true,
+        norm_2d: true,
+    };
+    let pad_norm = super::super::vae::TilePad {
+        ffn_down: false,
+        norm_2d: true,
+    };
+    let base_exact =
+        TileWork::charged_bytes(&vae, decoder.tile, slots, slots, 1, decoder.rgb_bytes, none)?;
+    let norm_exact = TileWork::charged_bytes(
+        &vae,
+        decoder.tile,
+        slots,
+        slots,
+        1,
+        decoder.rgb_bytes,
+        pad_norm,
+    )?;
+    let both_exact = TileWork::charged_bytes(
+        &vae,
+        decoder.tile,
+        slots,
+        slots,
+        1,
+        decoder.rgb_bytes,
+        pad_both,
+    )?;
+    assert_eq!(norm_exact, base_exact);
+    assert_eq!(both_exact - base_exact, slots * tokens * 256);
+    let both_paged = TileWork::charged_bytes(
+        &vae,
+        decoder.tile,
+        slots,
+        slots,
+        page,
+        decoder.rgb_bytes,
+        pad_both,
+    )?;
+    assert_eq!(
+        super::super::vae::TilePad::derive(
+            &vae,
+            decoder.tile,
+            (slots, slots, page, decoder.rgb_bytes),
+            both_paged,
+            (true, true),
+        )?,
+        (pad_both, "padded")
+    );
+    assert_eq!(
+        super::super::vae::TilePad::derive(
+            &vae,
+            decoder.tile,
+            (slots, slots, page, decoder.rgb_bytes),
+            both_paged - 1,
+            (true, true),
+        )?,
+        (pad_norm, "budget_insufficient")
+    );
+    assert_eq!(
+        super::super::vae::TilePad::derive(
+            &vae,
+            decoder.tile,
+            (slots, slots, page, decoder.rgb_bytes),
+            both_paged,
+            (true, false),
+        )?,
+        (pad_norm, "padded")
+    );
+    assert_eq!(
+        super::super::vae::TilePad::derive(
+            &vae,
+            decoder.tile,
+            (slots, slots, page, decoder.rgb_bytes),
+            both_paged,
+            (false, false),
+        )?,
+        (super::super::vae::TilePad::NONE, "ineligible")
     );
     let visit = DecoderVisitCost {
         weight_bytes: 1 << 30,

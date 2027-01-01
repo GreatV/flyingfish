@@ -1860,7 +1860,31 @@ impl Blas {
         use crate::backend::gpu::ops::linear;
         weight.validate()?;
         bias.validate()?;
-        linear::validate_call(weight.shape, input, &output.0)?;
+        let shape = LinearShape {
+            rows: input.shape[0] as usize,
+            output: weight.shape[0] as usize,
+            input: weight.shape[1] as usize,
+        };
+        let x_pitch = input.stride[0];
+        let padded = x_pitch != shape.input as u64;
+        if padded {
+            input.validate()?;
+            output.0.validate()?;
+            ensure!(
+                weight.shape[0] > 0
+                    && weight.shape[1] > 0
+                    && weight.shape.iter().all(|&v| v <= i32::MAX as u32)
+                    && input.shape[1] == weight.shape[1]
+                    && output.0.shape == [input.shape[0], weight.shape[0]]
+                    && input.stride[1] == 1
+                    && x_pitch == shape.input as u64 + 128
+                    && output.0.stride == [u64::from(weight.shape[0]), 1],
+                "pitched biased linear activation layout mismatch"
+            );
+            linear::disjoint(&input, &output.0)?;
+        } else {
+            linear::validate_call(weight.shape, input, &output.0)?;
+        }
         ensure!(
             weight.stride == [u64::from(weight.shape[1]), 1]
                 && bias.shape == [weight.shape[0]]
@@ -1869,16 +1893,17 @@ impl Blas {
         );
         linear::disjoint(&weight, &output.0)?;
         linear::disjoint(&bias, &output.0)?;
-        let shape = LinearShape {
-            rows: input.shape[0] as usize,
-            output: weight.shape[0] as usize,
-            input: weight.shape[1] as usize,
-        };
         let plans = self.plans.borrow();
         let plan = plans
             .get(&(shape, Some(bias.ptr), mode))
             .context("HIP biased linear shape/binding/rounding not prepared")?;
         if plan.row_invariant {
+            if padded {
+                ensure!(
+                    plan.choice.algorithm.is_none() && self.row_invariant_pitched.is_some(),
+                    "pitched biased linear requires row-invariant WMMA"
+                );
+            }
             let bias_mode = match mode {
                 LinearBiasMode::BeforeOutputRound => 1,
                 LinearBiasMode::AfterOutputRound => 2,
@@ -1889,9 +1914,10 @@ impl Blas {
                 [1.0, 0.0],
                 bias.ptr,
                 bias_mode,
-                None,
+                padded.then_some([shape.input as i32, x_pitch as i32]),
             );
         }
+        ensure!(!padded, "pitched biased linear requires row-invariant plan");
         if mode == LinearBiasMode::AfterOutputRound {
             let mut buffer = self
                 .rounded_output
@@ -2737,6 +2763,10 @@ impl Blas {
         self.row_invariant_pitched.is_some()
             && (input * size_of::<bf16>()).is_multiple_of(4096)
             && matches!(families.get(&(output, input)), Some(RowFamily::Wmma))
+    }
+
+    pub(crate) fn pad_biased_input(&self, input: usize) -> bool {
+        self.row_invariant_pitched.is_some() && (input * size_of::<bf16>()).is_multiple_of(4096)
     }
 
     pub(crate) fn bf16_row_family(&self) -> bool {
