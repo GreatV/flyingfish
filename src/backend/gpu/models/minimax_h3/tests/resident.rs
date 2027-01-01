@@ -785,6 +785,56 @@ fn h3_l4_e2_offline_replay_unifies_ffn_and_prevents_host_reserve_breach() -> Res
             .is_err()
     );
 
+    // The 4090 video request and RGB staging are both pending at placement.
+    let mut video = stages;
+    video[1] = DenseStage {
+        device: &[770_703_360; 50],
+        source: &[770_703_360; 50],
+        visits: 8,
+        load_scratch: 308_281_344,
+        fill_largest: &[33_554_432; 50],
+        fill_workers: 8,
+        compute_floor: 0.446_347_581_888_246_64,
+        ..stages[1]
+    };
+    video[2].visits = 28;
+    let initial = 47_008_436_224;
+    let mut budget = H3Budget::from_measured(24_826_871_808, 25_304_104_960, PAGE, initial)?;
+    let pending =
+        406_835_712 + rgb_staging + crate::generate::prefill::pinned_host_overhead(rgb_staging);
+    budget.charge_host("video_request_host", pending)?;
+    let (host, growth) = budget.video_host_budget(pending, || Ok(46_492_434_432))?;
+    let priced = try_price_dense_stages(
+        false,
+        video,
+        (9_718_734_848, host, PAGE),
+        StageRates {
+            pcie: 19_257_781_358.846_63,
+            disk: [
+                5_634_519_359.244_911,
+                5_775_402_466.994_406,
+                5_547_927_292.015_066,
+            ],
+            readers: [5_634_519_359.244_911; 4],
+        },
+        0.000_030_721_937_5,
+        [4, 8, 2],
+        false,
+    )?
+    .context("4090 resident video placement")?;
+    let (held, pinned, deferred) = super::super::pipeline::priced_host_bytes(&video, &priced)?;
+    let charged = held + crate::generate::prefill::pinned_host_overhead(pinned);
+    let needed = budget.host_reserve + pending + charged + 284_090_368;
+    assert!(
+        needed <= initial,
+        "video steady state short by {} bytes",
+        needed.saturating_sub(initial)
+    );
+    assert_eq!(growth, 516_001_792);
+    assert_eq!(deferred, 3_514_826_752);
+    assert!(priced.keeps_preload_ring);
+    assert_eq!(priced.plans[0].host.iter().filter(|&&h| h).count(), 28);
+
     // Part 4: Exact recorded 4090 resident-image replay (1024^2 t2i).
     // Without pinned_host_overhead, cond pins 41 layers leaving 10.3 MB slack; adding the measured
     // 268.9 MB pinned-page overhead drops request-2 host headroom to 4_094_685_184 B (< 4 GiB).

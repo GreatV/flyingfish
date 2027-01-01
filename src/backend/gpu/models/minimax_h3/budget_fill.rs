@@ -273,8 +273,17 @@ impl H3Budget {
             .host_initial_available
             .saturating_sub(usize::try_from(available()?)?);
         let debit = growth.saturating_sub(charged);
-        self.charge_host("image_setup", debit)?;
+        self.charge_host("resident_setup", debit)?;
         Ok(debit)
+    }
+
+    pub(super) fn video_host_budget(
+        &mut self,
+        pending: usize,
+        available: impl FnOnce() -> Result<u64>,
+    ) -> Result<(usize, usize)> {
+        let setup = self.charge_setup_growth(pending, available)?;
+        Ok((self.host_tier_budget(), setup))
     }
 
     pub(super) fn reserve_upload_slot(&mut self, dir: &Path, bytes: usize) -> Result<bool> {
