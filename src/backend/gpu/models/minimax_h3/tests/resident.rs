@@ -1205,6 +1205,111 @@ fn resident_edit_group_matches_independent() -> Result<()> {
 
 #[test]
 #[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_IMAGE"]
+fn resident_edit_reference_cache_reuses_canvas_and_matches_fresh() -> Result<()> {
+    use crate::models::minimax_h3::{ImageReference, ImageRequest, ImageRunOptions, ImageSession};
+    crate::test_support::gpu_window("GPU window not acknowledged")?;
+    let model = image_e2e_env("FF_H3_IMAGE")?;
+    let runtime = crate::test_support::TempDir::new("ff-h3-refcache")?;
+    let options = ImageRunOptions {
+        device: 0,
+        runtime_dir: runtime.path().to_owned(),
+        low_precision_attention: false,
+    };
+    for dir in ["text_encoder", "transformer_diffusers", "vae_diffusers"] {
+        plant_reader_calibration(&runtime, &model.join(dir), GATE_READER_RATES)?;
+    }
+    let pixels_a: Vec<u8> = (0..1024 * 1024)
+        .flat_map(|p| {
+            let (x, y) = (p % 1024, p / 1024);
+            [(3 * x + y) as u8, (x + 5 * y) as u8, (7 * x + 11 * y) as u8]
+        })
+        .collect();
+    let mut pixels_b = pixels_a.clone();
+    pixels_b[1024 * 512 * 3 + 512 * 3] ^= 1;
+    let make = |pixels: &[u8], seed: u64| {
+        let mut req = ImageRequest::new("a red cube on a white table", 1024, 1024, seed);
+        req.references.push(ImageReference {
+            image: crate::media::image::RgbImage {
+                width: 1024,
+                height: 1024,
+                pixels: pixels.to_vec(),
+            },
+        });
+        req
+    };
+    let png = |rgb: &[u8]| -> Result<_> {
+        let mut buf = Vec::new();
+        crate::media::write_png(&mut buf, 1024, 1024, rgb)?;
+        Ok(buf)
+    };
+    let reqs = [
+        make(&pixels_a, 41),
+        make(&pixels_a, 42),
+        make(&pixels_b, 42),
+        make(&pixels_a, 43),
+    ];
+    let mut fresh = ImageSession::open(&model, &options, [Ok(make(&pixels_a, 42))])?;
+    let fresh_out = fresh.render(&reqs[1])?;
+    let fresh_ref = fresh.reference_bits[0].clone();
+    let fresh_png = png(&fresh_out.rgb)?;
+    assert_eq!(fresh.reference_encodes(), 1);
+    drop(fresh);
+
+    let mut session = ImageSession::open(
+        &model,
+        &options,
+        [
+            Ok(make(&pixels_a, 41)),
+            Ok(make(&pixels_a, 42)),
+            Ok(make(&pixels_b, 42)),
+            Ok(make(&pixels_a, 43)),
+        ],
+    )?;
+    let out1 = session.render(&reqs[0])?;
+    assert_eq!(session.reference_encodes(), 1);
+    let out2 = session.render(&reqs[1])?;
+    assert_eq!(session.reference_encodes(), 1);
+    let out3 = session.render(&reqs[2])?;
+    assert_eq!(session.reference_encodes(), 2);
+    let out4 = session.render(&reqs[3])?;
+    assert_eq!(session.reference_encodes(), 3);
+
+    ensure!(
+        session.reference_bits[1] == fresh_ref,
+        "cached reference_bits differ from fresh"
+    );
+    ensure!(
+        out2.values
+            .iter()
+            .map(|x| x.to_bits())
+            .eq(fresh_out.values.iter().map(|x| x.to_bits())),
+        "cached latent differs from fresh"
+    );
+    ensure!(
+        png(&out2.rgb)? == fresh_png,
+        "cached PNG differs from fresh"
+    );
+    ensure!(
+        session.reference_bits[0] != session.reference_bits[1] && out1.rgb != out2.rgb,
+        "independent noise was not re-drawn on cache hit"
+    );
+    ensure!(
+        session.reference_bits[2] != session.reference_bits[1],
+        "1-byte pixel perturbation did not invalidate reference cache"
+    );
+    ensure!(
+        session.reference_bits[3] != session.reference_bits[1] && out4.rgb != out2.rgb,
+        "evicted reference re-encode did not draw fresh noise"
+    );
+    println!(
+        "H3_EDIT_REFCACHE PASS encodes=3 hit_exact=true noise_independent=true pixel_flip_miss=true out3_rgb_diff={} evicted_miss=true",
+        out3.rgb != out2.rgb
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "GPU; FF_Q38_GPU_WINDOW=granted, FF_H3_IMAGE"]
 fn resident_image_group_matches_serial() -> Result<()> {
     use crate::models::minimax_h3::{ImageRequest, ImageRunOptions, ImageSession};
     crate::test_support::gpu_window("GPU window not acknowledged")?;

@@ -1519,14 +1519,14 @@ fn encoder_reference_gate(
                 .is_err(),
                 "RUNNER_FAIL encoder accepted insufficient activation budget"
             );
-            let outputs = encoder.encode_frame(
+            let canvas = encoder.encode_canvas(
                 (s, &blas),
                 &mut work,
                 &tiles,
                 (&pixels, extent[0], extent[1]),
-                &eps,
                 shape.0,
             )?;
+            let outputs = encoder.sample_posterior(s, &canvas, &eps, shape.0)?;
             let mut taps = BTreeMap::new();
             for (role, buffer) in ["mean", "std", "normalized_latent"]
                 .into_iter()
@@ -1567,14 +1567,14 @@ fn encoder_reference_gate(
                 .context("RUNNER_FAIL control budget")?;
             let mut work =
                 EncodeWork::with_budget(s, &encoder, (tiles.height, tiles.width), budget)?;
-            let [_, _, out] = encoder.encode_frame(
+            let canvas = encoder.encode_canvas(
                 (s, &blas),
                 &mut work,
                 &tiles,
                 (&pixels, extent[0], extent[1]),
-                &eps,
                 shape.0,
             )?;
+            let [_, _, out] = encoder.sample_posterior(s, &canvas, &eps, shape.0)?;
             let detected = score(
                 "encoder control=posterior_mode",
                 &s.clone_dtoh(&out)?,
