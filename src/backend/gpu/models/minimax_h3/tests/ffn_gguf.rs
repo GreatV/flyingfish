@@ -253,6 +253,229 @@ fn lora_update_matches_eager_rounds() -> Result<()> {
     if BlockKernels::uses_rounded_update_64x128(&device.info.arch) {
         verify_lora_update_64x128_parity_and_guards(&device, &kernels)?;
     }
+    #[cfg(feature = "cuda")]
+    if matches!(
+        device.info.arch,
+        crate::backend::setup::DeviceArchitecture::Cuda(86 | 89)
+    ) {
+        verify_fused_lora(&device, &kernels)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn verify_fused_lora(device: &Device, kernels: &BlockKernels) -> Result<()> {
+    let s = &device.stream;
+    let module = cubin::module(&device.ctx, "gemm_skinny")?;
+    let qkv = module.load_function("rounded_update_rms_rotary_qkv")?;
+    let gate = module.load_function("rounded_update_silu_mul")?;
+    let data = |count: usize, seed: usize| -> Result<CudaSlice<bf16>> {
+        let pattern: Vec<_> = (0..count.min(524287))
+            .map(|i| {
+                let x = (i + seed).wrapping_mul(2654435761);
+                bf16::from_f32(((x ^ (x >> 13)) % 1009) as f32 / 512.0 - 1.0)
+            })
+            .collect();
+        let mut a = s.alloc_zeros(count)?;
+        for off in (0..count).step_by(pattern.len()) {
+            let n = pattern.len().min(count - off);
+            s.memcpy_htod(&pattern[..n], &mut a.slice_mut(off..off + n))?;
+        }
+        Ok(a)
+    };
+    let compare =
+        |name: &str, a: &CudaSlice<bf16>, b: &CudaSlice<bf16>, negative: bool| -> Result<()> {
+            ensure!(a.len() == b.len(), "extent");
+            let mut differences = 0;
+            for start in (0..a.len()).step_by(1 << 20) {
+                let span = start..a.len().min(start + (1 << 20));
+                let x = s.clone_dtoh(&a.slice(span.clone()))?;
+                let y = s.clone_dtoh(&b.slice(span))?;
+                ensure!(
+                    x.iter().chain(&y).all(|v| v.is_finite()),
+                    "nonfinite {name}"
+                );
+                differences += x
+                    .iter()
+                    .zip(y)
+                    .filter(|(l, r)| l.to_bits() != r.to_bits())
+                    .count();
+            }
+            println!(
+                "H3_FUSED_UPDATE {name} words={} control={negative} differences={differences}",
+                a.len()
+            );
+            ensure!(
+                (differences != 0) == negative,
+                "{name} mismatches={differences} control={negative}"
+            );
+            Ok(())
+        };
+    for (rows, heads, rank, rotary, f) in [
+        (67_usize, 3_usize, 72_usize, 64_usize, 192_usize),
+        (39740, 56, 128, 96, 14336),
+    ] {
+        let d = 128;
+        let width = heads * d;
+        let scale = 0.09375_f32;
+        let n = rows as i32;
+        let grid = |x: usize, y: usize, z: u32| LaunchConfig {
+            grid_dim: (x as u32, y as u32, z),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let norm = grid((rows * heads).div_ceil(32), 1, 1);
+        {
+            let a = data(rows * rank * 3, 11)?;
+            let w = [
+                data(width * rank, 17)?,
+                data(width * rank, 23)?,
+                data(width * rank, 29)?,
+            ];
+            let base = [
+                data(rows * width, 31)?,
+                data(rows * width, 37)?,
+                data(rows * width, 41)?,
+            ];
+            let (g, h, t) = (data(d, 43)?, data(d, 47)?, data(rows * rotary, 53)?);
+            let mut qr = s.alloc_zeros::<bf16>(rows * width)?;
+            let mut kr = s.alloc_zeros::<bf16>(rows * width)?;
+            let mut vr = s.alloc_zeros::<bf16>(rows * width)?;
+            let mut q = s.clone_dtod(&base[0])?;
+            let mut k = s.alloc_zeros::<bf16>(rows * width)?;
+            let mut v = s.alloc_zeros::<bf16>(rows * width)?;
+            let mut run = |q: &mut CudaSlice<bf16>, weight: &CudaSlice<bf16>| -> Result<()> {
+                unsafe {
+                    s.launch_builder(&qkv)
+                        .arg(weight)
+                        .arg(&w[1])
+                        .arg(&w[2])
+                        .arg(&a)
+                        .arg(q)
+                        .arg(&base[1])
+                        .arg(&base[2])
+                        .arg(&mut k)
+                        .arg(&mut v)
+                        .arg(&g)
+                        .arg(&h)
+                        .arg(&t)
+                        .arg(&n)
+                        .arg(&(width as i32))
+                        .arg(&(rank as i32))
+                        .arg(&scale)
+                        .arg(&(rotary as i32))
+                        .arg(&1e-5_f32)
+                        .launch(grid(heads, rows.div_ceil(64), 3))?;
+                }
+                Ok(())
+            };
+            let negative = if heads == 3 {
+                let mut other = s.clone_dtod(&base[0])?;
+                let mut wrong = s.clone_dtoh(&w[0])?;
+                wrong.rotate_left(d * rank);
+                run(&mut other, &s.clone_htod(&wrong)?)?;
+                Some(other)
+            } else {
+                None
+            };
+            run(&mut q, &w[0])?;
+            for i in 0..3 {
+                kernels.lora_update(
+                    s,
+                    matrix(&w[i], s, width, rank)?,
+                    rows_view(&a, s, i * rank, rows, rank, 3 * rank)?,
+                    &mut TensorMut(matrix(&base[i], s, rows, width)?),
+                    scale,
+                )?;
+            }
+            unsafe {
+                s.launch_builder(&kernels.rotary_q)
+                    .arg(&base[0])
+                    .arg(&g)
+                    .arg(&mut qr)
+                    .arg(&t)
+                    .arg(&0_i32)
+                    .arg(&n)
+                    .arg(&(heads as i32))
+                    .arg(&(d as i32))
+                    .arg(&(rotary as i32))
+                    .arg(&n)
+                    .arg(&1e-5_f32)
+                    .launch(norm)?;
+                s.launch_builder(&kernels.rotary_kv)
+                    .arg(&base[1])
+                    .arg(&h)
+                    .arg(&base[2])
+                    .arg(&mut kr)
+                    .arg(&mut vr)
+                    .arg(&t)
+                    .arg(&0_i32)
+                    .arg(&n)
+                    .arg(&(heads as i32))
+                    .arg(&(d as i32))
+                    .arg(&(rotary as i32))
+                    .arg(&n)
+                    .arg(&1e-5_f32)
+                    .launch(norm)?;
+            }
+            compare("K", &kr, &k, false)?;
+            compare("V", &vr, &v, false)?;
+            compare("Q", &qr, &q, false)?;
+            if let Some(other) = negative {
+                compare("Q shifted one head", &qr, &other, true)?;
+            }
+        }
+        let a = data(rows * rank, 59)?;
+        let w = data(2 * f * rank, 61)?;
+        let y = data(rows * 2 * f, 67)?;
+        let mut out = s.alloc_zeros::<bf16>(rows * f)?;
+        let mut reference = s.alloc_zeros::<bf16>(rows * f)?;
+        let run = |weights: &CudaSlice<bf16>, out: &mut CudaSlice<bf16>| -> Result<()> {
+            unsafe {
+                s.launch_builder(&gate)
+                    .arg(weights)
+                    .arg(&a)
+                    .arg(&y)
+                    .arg(&n)
+                    .arg(&((2 * f) as i32))
+                    .arg(&(rank as i32))
+                    .arg(&scale)
+                    .arg(out)
+                    .launch(grid(f / 64, rows.div_ceil(64), 1))?;
+            }
+            Ok(())
+        };
+        run(&w, &mut out)?;
+        let negative = if heads == 3 {
+            let mut other = s.alloc_zeros(rows * f)?;
+            let mut wrong = s.clone_dtoh(&w)?;
+            wrong.rotate_left(64 * rank);
+            run(&s.clone_htod(&wrong)?, &mut other)?;
+            Some(other)
+        } else {
+            None
+        };
+        kernels.lora_update(
+            s,
+            matrix(&w, s, 2 * f, rank)?,
+            matrix(&a, s, rows, rank)?,
+            &mut TensorMut(matrix(&y, s, rows, 2 * f)?),
+            scale,
+        )?;
+        unsafe {
+            s.launch_builder(&kernels.swiglu)
+                .arg(&y)
+                .arg(&mut reference)
+                .arg(&n)
+                .arg(&(f as i32))
+                .arg(&3_i32)
+                .launch(flat(rows * f / 8))?;
+        }
+        compare("FFN", &reference, &out, false)?;
+        if let Some(other) = negative {
+            compare("FFN shifted tile", &reference, &other, true)?;
+        }
+    }
     Ok(())
 }
 

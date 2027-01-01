@@ -716,6 +716,9 @@ extern "C" __global__ __launch_bounds__(256) void gemm_bf16_row_invariant_pitche
 // tiny requires positive even in, even ldw >= in, and 4B-aligned W/X bases.
 #include "../arch/async_copy_ldmatrix.cuh"
 #include <cuda_runtime.h>
+#if !defined(__HIP__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#include "../rope/rotary.cuh"
+#endif
 #include <cuda_bf16.h>
 #include <type_traits>
 
@@ -1147,10 +1150,12 @@ __device__ __forceinline__ int rounded_swz8(int row, int c8) {
 
 // 64x128 two-stage cp.async MMA tile with shared-staged 128-bit coalesced Y update.
 // Traverses K in ascending 16-wide mma_16816 slices and preserves rounded_update rounding.
-template <bool HoistCs>
+template <bool HoistCs, bool Gate = false, bool Qkv = false>
 __device__ __forceinline__ void gemm_rounded_update_tile_64x128(
     const bf16* __restrict__ W, const bf16* __restrict__ X, bf16* __restrict__ Y,
-    int rows, int out_features, int in_features, int pitch, float scale) {
+    int rows, int out_features, int in_features, int pitch, float scale,
+    bf16* output = nullptr, const bf16* norm = nullptr, const bf16* table = nullptr,
+    int rotary = 0, float eps = 0.f) {
     constexpr int BM = 64;
     constexpr int BN = 128;
     constexpr int BK = 64;
@@ -1162,18 +1167,21 @@ __device__ __forceinline__ void gemm_rounded_update_tile_64x128(
 
     if (blockDim.x != THREADS || blockDim.y != 1 || blockDim.z != 1 ||
         gridDim.x != (out_features + BN - 1) / BN ||
-        gridDim.y != (rows + BM - 1) / BM || gridDim.z != 1 ||
+        gridDim.y != (rows + BM - 1) / BM || gridDim.z != (Qkv ? 3 : 1) ||
         rows < 1 || out_features < 2 || (out_features & 1) != 0 ||
         in_features < 8 || (in_features & 7) != 0 || pitch < in_features ||
         (pitch & 7) != 0 || !W || !X || !Y ||
         (((uintptr_t)W | (uintptr_t)X) & 15u) != 0u ||
-        ((uintptr_t)Y & 3u) != 0u) {
+        ((uintptr_t)Y & 3u) != 0u ||
+        ((Gate || Qkv) && ((out_features % BN) || !output || (((uintptr_t)Y | (uintptr_t)output) & 15u))) ||
+        (Qkv && (!norm || !table || rotary <= 0 || rotary > BN || rotary % 16 ||
+                 (((uintptr_t)norm | (uintptr_t)table) & 15u)))) {
         __trap();
         return;
     }
 
     const int row_base = static_cast<int>(blockIdx.y) * BM;
-    const int out_base = static_cast<int>(blockIdx.x) * BN;
+    const int out_base = static_cast<int>(blockIdx.x) * (Gate ? BN / 2 : BN);
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
     const int lane = tid & 31;
@@ -1183,6 +1191,17 @@ __device__ __forceinline__ void gemm_rounded_update_tile_64x128(
     __shared__ __align__(16) unsigned short smem[2 * (X_STAGE + W_STAGE)];
     const auto* w_u16 = reinterpret_cast<const unsigned short*>(W);
     const auto* x_u16 = reinterpret_cast<const unsigned short*>(X);
+
+    uint4 base[4];
+    if constexpr (Gate || Qkv) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int r = row_base + (Gate ? tid / 8 + (i / 2) * 32 : tid / 16 + i * 16);
+            const int c = out_base + (Gate ? tid % 8 * 8 + (i % 2) * (out_features / 2) : tid % 16 * 8);
+            base[i] = r < rows ? load_y_u4_cs(reinterpret_cast<const uint4*>(Y + (size_t)r * out_features + c))
+                               : make_uint4(0, 0, 0, 0);
+        }
+    }
 
     auto load_stage = [&](int stage, int k0) {
         unsigned short* xs = smem + (stage ? X_STAGE : 0);
@@ -1201,7 +1220,7 @@ __device__ __forceinline__ void gemm_rounded_update_tile_64x128(
         for (int v = tid; v < BN * 8; v += THREADS) {
             const int r = v >> 3;
             const int c8 = v & 7;
-            const int o = out_base + r;
+            const int o = out_base + (Gate ? r % 64 + (r / 64) * (out_features / 2) : r);
             const int k = k0 + (c8 << 3);
             const bool ok = (o < out_features) && (k < in_features);
             const unsigned short* src = ok ? (w_u16 + (size_t)o * in_features + k) : w_u16;
@@ -1276,6 +1295,68 @@ __device__ __forceinline__ void gemm_rounded_update_tile_64x128(
     }
     __syncthreads();
 
+    union Pack { uint4 u; unsigned w[4]; bf16 v[8]; };
+    auto read8 = [](const bf16* p) { return *reinterpret_cast<const uint4*>(p); };
+    if constexpr (Gate) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int r = tid / 8 + i * 32, c = tid % 8 * 8;
+            if (row_base + r >= rows) continue;
+            const bf16* p = es + r * E_STRIDE + c;
+            Pack g{rounded_add_u4(base[2*i], read8(p))}, u{rounded_add_u4(base[2*i+1], read8(p + 64))};
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const float h = __bfloat162float(u.v[j]);
+                g.v[j] = __hmul(__float2bfloat16(h / (1.f + expf(-h))), g.v[j]);
+            }
+            *reinterpret_cast<uint4*>(output + (size_t)(row_base + r) * (out_features / 2) + out_base + c) = g.u;
+        }
+        return;
+    }
+    if constexpr (Qkv) {
+        const int c = tid % 16 * 8, half = rotary / 2;
+        const Pack gamma{read8(norm + c)};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int r = tid / 16 + i * 16, row = row_base + r;
+            Pack v{rounded_add_u4(base[i], read8(es + r * E_STRIDE + c))};
+            if (blockIdx.z != 2) {
+                float sum = 0.f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float x = __bfloat162float(v.v[j]);
+                    sum += x * x;
+                }
+#pragma unroll
+                for (int o = 8; o; o >>= 1) sum += __shfl_xor_sync(0xffffffff, sum, o);
+                const float inv = rsqrtf(sum / BN + eps);
+#pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    v.v[j] = __float2bfloat16((__bfloat162float(v.v[j]) * inv) * __bfloat162float(gamma.v[j]));
+                const int other = c < half ? c + half : (c < rotary ? c - half : c);
+                Pack peer{};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) peer.w[j] = __shfl_sync(0xffffffff, v.w[j], other / 8, 16);
+                if (row < rows && c < rotary) {
+                    const bf16* p = table + (size_t)row * rotary + (c < half ? c : c - half);
+                    const Pack co{read8(p)}, si{read8(p + half)};
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        bf16 lo, hi;
+                        rotary_pair(c < half ? v.v[j] : peer.v[j], c < half ? peer.v[j] : v.v[j],
+                                    co.v[j], si.v[j], &lo, &hi);
+                        v.v[j] = c < half ? lo : hi;
+                    }
+                }
+            }
+            // Q is row-major in place. K and V are head-major.
+            const size_t dst = blockIdx.z ? (size_t)out_base * rows + (size_t)row * BN
+                                          : (size_t)row * out_features + out_base;
+            if (row < rows) *reinterpret_cast<uint4*>((blockIdx.z ? output : Y) + dst + c) = v.u;
+        }
+        return;
+    }
+
     const bool full_n = (out_base + BN <= out_features);
     const bool vec_y = ((out_features & 7) == 0) && (((uintptr_t)Y & 15u) == 0u);
     if (full_n && vec_y) {
@@ -1340,6 +1421,20 @@ __device__ __forceinline__ void gemm_rounded_update_tile_64x128(
             *dst = rounded_add_bf16x2(*dst, sv);
         }
     }
+}
+extern "C" __global__ __launch_bounds__(256, 2) void rounded_update_silu_mul(
+    const bf16* w, const bf16* x, bf16* y, int rows, int width, int rank, float scale, bf16* out) {
+    gemm_rounded_update_tile_64x128<true, true>(w, x, y, rows, width, rank, rank, scale, out);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void rounded_update_rms_rotary_qkv(
+    const bf16* qw, const bf16* kw, const bf16* vw, const bf16* x,
+    bf16* q, bf16* k, bf16* v, bf16* ko, bf16* vo, const bf16* qn, const bf16* kn,
+    const bf16* table, int rows, int width, int rank, float scale, int rotary, float eps) {
+    const int z = blockIdx.z;
+    gemm_rounded_update_tile_64x128<true, false, true>(
+        z == 0 ? qw : (z == 1 ? kw : vw), x + z * rank, z == 0 ? q : (z == 1 ? k : v),
+        rows, width, rank, 3 * rank, scale, z == 2 ? vo : ko, z == 0 ? qn : kn, table, rotary, eps);
 }
 #endif
 

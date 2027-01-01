@@ -496,6 +496,13 @@ fn load_dense_blocks<const LORA: bool>(
 }
 
 impl Dit {
+    pub(super) fn dense_blocks(&self) -> bool {
+        self.blocks
+            .iter()
+            .flat_map(|b| &b.linears)
+            .all(|l| matches!(l, super::storage::BlockLinear::Dense { .. }))
+    }
+
     #[cfg(test)]
     pub(crate) fn new(
         d: &Device,
