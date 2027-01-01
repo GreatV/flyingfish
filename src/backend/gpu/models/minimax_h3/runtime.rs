@@ -910,7 +910,7 @@ impl Dit {
                     workers: dit_workers,
                     upload_slot: false,
                     in_place: true,
-                    single_pass: false,
+                    deferred_host: false,
                 },
                 (d, budget),
                 &mut base,

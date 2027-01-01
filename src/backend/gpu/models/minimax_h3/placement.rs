@@ -429,7 +429,7 @@ pub(super) fn place_layers(
             workers: supply_workers,
             upload_slot,
             in_place,
-            single_pass: false,
+            deferred_host: false,
         },
         (d, budget),
         base,
@@ -453,8 +453,8 @@ pub(super) struct StageLayers<'a> {
     /// The stage rebinds its weight views on every visit, so its native disk layers are read in
     /// place on a unified pool.
     pub(super) in_place: bool,
-    /// One cold pass of a single image uses the tier, and no other stage shares its upload slots.
-    pub(super) single_pass: bool,
+    /// Host layers allocate anonymously and register after their fill finishes.
+    pub(super) deferred_host: bool,
 }
 
 pub(super) fn bind_layers(
@@ -473,7 +473,7 @@ pub(super) fn bind_layers(
         workers,
         upload_slot,
         in_place,
-        single_pass,
+        deferred_host,
     } = stage;
     let tier = if plan.slot_bytes > 0 {
         let dir = base.reader.dir.clone();
@@ -485,7 +485,7 @@ pub(super) fn bind_layers(
                 base.manifest,
                 plan,
                 d,
-                (None, shared, single_pass),
+                (None, shared, deferred_host),
                 visits,
                 (workers, upload_slot),
             )?
