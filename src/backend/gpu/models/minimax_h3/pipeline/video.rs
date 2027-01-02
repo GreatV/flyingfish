@@ -1088,6 +1088,7 @@ impl VideoSession {
                         resident_preload_bytes: 0,
                         compute_floor: 0.0,
                         read_cost: &[],
+                        in_place: budget.unified_pool && !device.info.arch.fp16_stored_half(),
                     },
                     DenseStage {
                         device: &dit_layers,
@@ -1100,6 +1101,7 @@ impl VideoSession {
                         resident_preload_bytes: 0,
                         compute_floor,
                         read_cost: &dit_costs,
+                        in_place: budget.unified_pool && args.sizing.native,
                     },
                     DenseStage {
                         device: &decoder_layers,
@@ -1112,6 +1114,7 @@ impl VideoSession {
                         resident_preload_bytes: decoder_preload_ring,
                         compute_floor: 0.0,
                         read_cost: &[],
+                        in_place: false,
                     },
                 ];
                 // The supplies' mapping pages are device bytes the FFN plan and the decoder's

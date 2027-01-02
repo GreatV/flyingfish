@@ -2204,6 +2204,7 @@ fn video_placement_sizes_decoder_groups_from_remaining_memory() -> Result<()> {
         resident_preload_bytes: 0,
         compute_floor: 0.0,
         read_cost: &[],
+        in_place: false,
     };
     let stages = [
         small,
@@ -2667,6 +2668,7 @@ fn edit_admission_prices_unified_supplies_before_binding() -> Result<()> {
         resident_preload_bytes: 0,
         compute_floor: 0.0,
         read_cost: &[],
+        in_place: false,
     };
     let stages = [
         stage,
@@ -2770,6 +2772,7 @@ fn edit_admission_requires_a_complete_tier_at_the_last_byte() -> Result<()> {
         resident_preload_bytes: 0,
         compute_floor: 0.0,
         read_cost: &[],
+        in_place: false,
     };
     let stages = [
         first,

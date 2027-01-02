@@ -104,6 +104,7 @@ pub(in crate::backend::gpu::models) struct DenseSizing {
     pub(super) fill_workers: usize,
     pub(super) largest: usize,
     pub(super) staging: usize,
+    pub(super) native: bool,
     pub(super) transient: usize,
 }
 
@@ -165,6 +166,7 @@ pub(super) fn dense_sizing(
         .max()
         .unwrap_or(0);
     Ok(DenseSizing {
+        native: staging == 0 && !fp16,
         layers: device_layers,
         source_layers,
         fill_largest,
@@ -1391,6 +1393,7 @@ pub(in crate::backend::gpu::models) fn choose_single_video_dit(
             resident_preload_bytes: 0,
             compute_floor: cost.compute,
             read_cost: &[],
+            in_place: budget.unified_pool && args.sizing.native,
         };
         let plan = cost.choose(stage, &kept_slots, limits, (mapping, args.workers))?;
         (plan, cap, budget.host_tier_budget())
@@ -1874,6 +1877,7 @@ pub(super) fn choose_single_image_dit(
             resident_preload_bytes: 0,
             compute_floor,
             read_cost: &[],
+            in_place: false,
         };
         if let (_, Some(spread)) = stage.price_pins(&plan, (pcie, args.disk), args.workers) {
             plan = spread;
@@ -1922,6 +1926,7 @@ fn cold_video_prices_first_wait_and_pinned_supply() -> Result<()> {
         resident_preload_bytes: 0,
         compute_floor: 0.446,
         read_cost: &[],
+        in_place: false,
     };
     let mut cost = ColdVideo {
         disk: 4.5e9,
@@ -1988,6 +1993,7 @@ fn cold_image_charges_pinned_mapping() -> Result<()> {
     use crate::generate::prefill::{device_reserve, pinned_mapping_bytes};
     let (block, owned, page) = (770_703_360usize, 1_100_800usize, 2usize << 20);
     let sizing = DenseSizing {
+        native: true,
         layers: vec![block; 50],
         source_layers: vec![block; 50],
         fill_largest: vec![],
