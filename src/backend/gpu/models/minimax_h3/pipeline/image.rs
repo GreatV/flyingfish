@@ -1047,6 +1047,7 @@ impl ImageSession {
                         resident_preload_bytes: 0,
                         compute_floor: 0.0,
                         read_cost: &[],
+                        in_place: budget.unified_pool && !d.info.arch.fp16_stored_half(),
                     },
                     DenseStage {
                         device: &args.sizing.layers,
@@ -1062,6 +1063,7 @@ impl ImageSession {
                         resident_preload_bytes: 0,
                         compute_floor,
                         read_cost: &dit_costs,
+                        in_place: budget.unified_pool && args.sizing.native,
                     },
                     DenseStage {
                         device: &decoder_layers,
@@ -1074,6 +1076,7 @@ impl ImageSession {
                         resident_preload_bytes: decoder_preload_ring,
                         compute_floor: 0.0,
                         read_cost: &[],
+                        in_place: false,
                     },
                 ];
                 let encoder = encoder.take();

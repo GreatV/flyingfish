@@ -17,6 +17,7 @@ pub(crate) struct DenseStage<'a> {
     pub compute_floor: f64,
     /// Per-layer read cost score (confirmed slow strata); empty or all-equal keeps today's spread.
     pub read_cost: &'a [u32],
+    pub in_place: bool,
 }
 
 /// Reader counts a disk supply takes, ascending: the calibration measures every count and a
@@ -186,7 +187,7 @@ impl DenseStage<'_> {
     /// Seconds over the visits that the stream waits on weights: the end of the last layer's
     /// compute less the compute itself, every layer computing for `compute`. An upload waits for
     /// its read, for the upload before it and for the compute that frees its device slot.
-    /// Concurrent readers at `workers > 1` are approximated as one FIFO pipe at aggregate `disk`.
+    /// Uploaded layers with concurrent readers at `workers > 1` are approximated as one FIFO pipe at aggregate `disk`.
     pub(crate) fn price(
         self,
         plan: &DensePlacement,
@@ -194,6 +195,9 @@ impl DenseStage<'_> {
         compute: f64,
         workers: usize,
     ) -> f64 {
+        if self.in_place {
+            return self.in_place_price(plan, disk, compute, workers);
+        }
         let mut read_at = 0.0f64;
         let mut upload_at = 0.0f64;
         let mut compute_at = 0.0f64;
@@ -227,6 +231,53 @@ impl DenseStage<'_> {
             compute_sum += compute;
         }
         (compute_at - compute_sum).max(0.0) * self.visits as f64
+    }
+
+    fn in_place_price(self, plan: &DensePlacement, disk: f64, compute: f64, workers: usize) -> f64 {
+        if compute == 0.0 || plan.disk_bytes == 0 {
+            return plan.disk_bytes as f64 / disk * self.visits as f64;
+        }
+        let layers = plan.slots.iter().flatten().count();
+        let mut reads = (0..self.visits)
+            .flat_map(|_| plan.slots.iter().zip(self.source))
+            .filter_map(|(slot, &bytes)| slot.map(|_| bytes as f64 / disk));
+        let mut pending: std::collections::VecDeque<_> =
+            reads.by_ref().take(workers.min(layers)).collect();
+        let mut wait = 0.0;
+        for slot in (0..self.visits).flat_map(|_| &plan.slots) {
+            // Each active read receives the same service until the demanded read completes.
+            if slot.is_some() {
+                let demand = pending
+                    .pop_front()
+                    .expect("each disk layer has an issued read");
+                wait += demand;
+                for other in &mut pending {
+                    wait += other.min(demand);
+                    *other = (*other - demand).max(0.0);
+                }
+            }
+            let mut left = compute;
+            while left > 0.0 {
+                let active = pending.iter().filter(|&&s| s > 0.0);
+                let count = active.clone().count() as f64;
+                if count == 0.0 {
+                    break;
+                }
+                let next = active.copied().fold(f64::INFINITY, f64::min);
+                let share = (left / count).min(next);
+                for other in &mut pending {
+                    *other = (*other - share).max(0.0);
+                }
+                left -= next * count;
+            }
+            // The in-place slot stays bound through the layer's compute.
+            if slot.is_some()
+                && let Some(read) = reads.next()
+            {
+                pending.push_back(read);
+            }
+        }
+        wait
     }
 
     fn pin(self, plan: &mut DensePlacement, layer: usize) {
@@ -310,6 +361,9 @@ impl DenseStage<'_> {
         let mut layers = 0;
         let mut max_fill_tensor = 0usize;
         for layer in self.pin_order(plan.slots.len()) {
+            if self.in_place {
+                break;
+            }
             if plan.slots[layer].is_some() {
                 self.pin(&mut plan, layer);
                 layers += 1;

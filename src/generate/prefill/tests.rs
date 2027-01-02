@@ -13,6 +13,7 @@ fn dense_stage(device: &[usize]) -> DenseStage<'_> {
         resident_preload_bytes: 0,
         compute_floor: 0.0,
         read_cost: &[],
+        in_place: false,
     }
 }
 
@@ -1512,6 +1513,104 @@ fn one_pool_slow_bound_pins_transformer_resident_with_zero_host_tier() -> Result
         own_dit.2 > 0 && pinned_dit.0 > own_dit.0 && pinned_dit.2 < own_dit.2,
         "slow bound did not shift transformer off disk: pinned={pinned_dit:?} own={own_dit:?}"
     );
+    Ok(())
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[test]
+fn pooled_supply_prices_shared_reads_through_compute() -> Result<()> {
+    let conditioner = [975_175_680; 50];
+    let dit = [770_703_360; 50];
+    let image = [33_593_344; 24];
+    let video = [134_295_552; 36];
+    let readers = [490_310_806., 1_687_262_394., 1_575_595_706., 1_392_433_049.];
+    for (is_video, room, floor, expected) in [
+        (false, 45_495_865_445, 0.122739689, [40, 16, 0]),
+        (false, 42_435_899_923, 0.236476453, [34, 27, 0]),
+        (true, 33_467_595_398, 2.556186428, [37, 49, 0]),
+    ] {
+        let (visits, workers, decoder, staging, scratch, disk, readers) = if is_video {
+            (
+                [1, 8, 14],
+                8,
+                &video[..],
+                268_566_528,
+                134_217_728,
+                [2_100_677_669., 1_875_776_178., 17_098_639_067.],
+                [467_114_706., 2_100_677_669., 2_037_521_849., 1_700_607_076.],
+            )
+        } else {
+            (
+                [3, 18, 3],
+                2,
+                &image[..],
+                67_174_400,
+                33_554_432,
+                [readers[1], 2_041_349_634., 1_899_871_233.],
+                readers,
+            )
+        };
+        let mut costs = [0; 50];
+        if is_video {
+            costs[..9].copy_from_slice(&[90, 89, 88, 90, 90, 90, 89, 87, 2]);
+        }
+        let source = vec![staging; decoder.len()];
+        let stages = [
+            DenseStage {
+                visits: visits[0],
+                load_scratch: 262_144_000,
+                in_place: true,
+                ..dense_stage(&conditioner)
+            },
+            DenseStage {
+                visits: visits[1],
+                load_scratch: 308_281_344,
+                in_place: true,
+                compute_floor: floor,
+                read_cost: &costs,
+                ..dense_stage(&dit)
+            },
+            DenseStage {
+                source: &source,
+                visits: visits[2],
+                load_scratch: scratch,
+                device_staging: staging,
+                resident_preload_bytes: 25_182_208,
+                ..dense_stage(decoder)
+            },
+        ];
+        let (priced, _) = try_price_reader_counts(
+            false,
+            stages,
+            (room, room, 2_097_152),
+            StageRates {
+                pcie: if is_video { 83.6356e9 } else { 82.2272e9 },
+                disk,
+                readers,
+            },
+            if is_video { 0.000031714078125 } else { 0.0 },
+            [workers; 2],
+            true,
+        )?
+        .context("pooled supply placement missing")?;
+        assert_eq!(
+            priced
+                .plans
+                .each_ref()
+                .map(|plan| plan.slots.iter().flatten().count()),
+            expected
+        );
+        assert_eq!(priced.stage_workers, [2, workers, workers]);
+        assert!(priced.keeps_preload_ring);
+        assert!((priced.exposed_seconds.iter().sum::<f64>() - priced.seconds()).abs() < 1e-8);
+    }
+    let padded = DenseStage {
+        source: &[3, 1, 2],
+        in_place: true,
+        ..dense_stage(&[8; 3])
+    };
+    let (_, plan) = padded.choices(usize::MAX, 1)?.remove(0);
+    assert_eq!(padded.price(&plan, (2.0, 1.0), 1.0, 2), 5.0);
     Ok(())
 }
 

@@ -1185,6 +1185,7 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
                 resident_preload_bytes: 0,
                 compute_floor: 0.0,
                 read_cost: &[],
+                in_place: false,
             },
             DenseStage {
                 device: &dit_device,
@@ -1197,6 +1198,7 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
                 resident_preload_bytes: 0,
                 compute_floor: 0.0,
                 read_cost: &[],
+                in_place: false,
             },
             DenseStage {
                 device: &dec_device,
@@ -1209,6 +1211,7 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
                 resident_preload_bytes: preload_bytes,
                 compute_floor: 0.0,
                 read_cost: &[],
+                in_place: false,
             },
         ]
     };
@@ -1307,6 +1310,7 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
             resident_preload_bytes: 0,
             compute_floor: 0.0,
             read_cost: &[],
+            in_place: false,
         },
         DenseStage {
             device: &tight_dit,
@@ -1319,6 +1323,7 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
             resident_preload_bytes: 0,
             compute_floor: 0.0,
             read_cost: &[],
+            in_place: false,
         },
         DenseStage {
             device: &tight_dec,
@@ -1331,6 +1336,7 @@ fn resident_planner_keeps_vae_preload_ring_on_4090_and_tight_budgets() -> Result
             resident_preload_bytes: vae_ring_floor,
             compute_floor: 0.0,
             read_cost: &[],
+            in_place: false,
         },
     ];
     // Device fits decoder resident (80 MiB) + dit 2 slots (164 MiB) + cond 2 slots (204 MiB)
