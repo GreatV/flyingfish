@@ -1380,7 +1380,7 @@ impl ImageSession {
             &text_spec,
             (TEXT_ENCODER_LAYER, count, temporary),
             Source::new(&dir, &text_manifest, d.info.arch.fp16_stored_half()),
-            (Placement::Derived, Some((text_plan, text_workers))),
+            (Placement::Derived, Some((text_plan, text_workers, false))),
             (group.visits, group.peak, shared.as_mut()),
             (ring_workers, false),
         )?;

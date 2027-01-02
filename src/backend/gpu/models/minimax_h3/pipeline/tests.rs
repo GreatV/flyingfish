@@ -1369,7 +1369,7 @@ fn hyperflow_composition_matches_frozen_references() -> Result<()> {
                 (&device, &mut blas, &mut budget),
                 (&component, None, None),
                 (&spec, &layout),
-                (request.evaluations, None, request.shifts, false),
+                (request.evaluations, 1, request.shifts, false),
                 &mut |budget, args, bind_ffn| {
                     choose_single_video_dit(
                         budget,
