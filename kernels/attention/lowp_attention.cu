@@ -965,24 +965,79 @@ extern "C" __global__ void __maxnreg__(160) attention_lowp_d128_fp16(const int8_
 #endif
 }
 
-// One block per head, 128 threads. The channel mean is the row-order sum divided by rows.
+// 4 warps per head (32 channels each); double-buffered 16B loads, strict row-order FP32 sum.
 // mean_out is 0 when mean_center is 0.
 extern "C" __global__ void lowp_k_channel_mean(const __nv_bfloat16* k, float* mean_out, int rows, int heads,
                                                 int mean_center) {
-    if (blockDim.x != 128 || blockDim.y != 1 || blockDim.z != 1 || rows <= 0 || heads <= 0 ||
-        blockIdx.x >= static_cast<unsigned>(heads) || (mean_center != 0 && mean_center != 1) ||
-        k == nullptr || mean_out == nullptr) {
+    if (blockDim.x != 32 || blockDim.y != 1 || blockDim.z != 1 || rows <= 0 || heads <= 0 ||
+        gridDim.x != 4 || gridDim.y != static_cast<unsigned>(heads) || gridDim.z != 1 ||
+        (mean_center != 0 && mean_center != 1) || k == nullptr || mean_out == nullptr ||
+        (reinterpret_cast<uintptr_t>(k) & 15) != 0) {
         FF_TRAP();
         return;
     }
-    const int head = static_cast<int>(blockIdx.x);
-    const int channel = static_cast<int>(threadIdx.x);
-    const __nv_bfloat16* base = k + (static_cast<long long>(head) * rows) * kLowpDim + channel;
+    const int ch0 = static_cast<int>(blockIdx.x) * 32;
+    const int head = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int channel = ch0 + tid;
     float mean = 0.0f;
     if (mean_center) {
+        const __nv_bfloat16* head_base = k + (static_cast<long long>(head) * rows) * kLowpDim;
         float sum = 0.0f;
-        for (int row = 0; row < rows; ++row) {
-            const float value = __bfloat162float(base[static_cast<long long>(row) * kLowpDim]);
+        int row = 0;
+        if (rows >= 32) {
+            __shared__ alignas(16) uint16_t smem[32][32];
+            const int row_off = tid >> 2;
+            const int vec_c = tid & 3;
+            const __nv_bfloat16* row_ptr = head_base + static_cast<long long>(row_off) * kLowpDim + ch0;
+            uint4 cur[4];
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                cur[b] = reinterpret_cast<const uint4*>(row_ptr + static_cast<long long>(b * 8) * kLowpDim)[vec_c];
+            }
+            for (; row + 64 <= rows; row += 32) {
+                const __nv_bfloat16* nxt_ptr = row_ptr + 32 * kLowpDim;
+                uint4 nxt[4];
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    nxt[b] = reinterpret_cast<const uint4*>(nxt_ptr + static_cast<long long>(b * 8) * kLowpDim)[vec_c];
+                }
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    reinterpret_cast<uint4*>(smem[b * 8 + row_off])[vec_c] = cur[b];
+                }
+                __syncwarp();
+                unsigned bad = 0;
+#pragma unroll
+                for (int r = 0; r < 32; ++r) {
+                    const uint16_t bits = smem[r][tid];
+                    bad |= ((bits & 0x7F80u) == 0x7F80u);
+                    sum += __bfloat162float(__ushort_as_bfloat16(bits));
+                }
+                if (bad) FF_TRAP();
+                __syncwarp();
+                row_ptr = nxt_ptr;
+#pragma unroll
+                for (int b = 0; b < 4; ++b) cur[b] = nxt[b];
+            }
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                reinterpret_cast<uint4*>(smem[b * 8 + row_off])[vec_c] = cur[b];
+            }
+            __syncwarp();
+            unsigned bad = 0;
+#pragma unroll
+            for (int r = 0; r < 32; ++r) {
+                const uint16_t bits = smem[r][tid];
+                bad |= ((bits & 0x7F80u) == 0x7F80u);
+                sum += __bfloat162float(__ushort_as_bfloat16(bits));
+            }
+            if (bad) FF_TRAP();
+            row += 32;
+        }
+        const __nv_bfloat16* col_base = head_base + channel;
+        for (; row < rows; ++row) {
+            const float value = __bfloat162float(col_base[static_cast<long long>(row) * kLowpDim]);
             if (!isfinite(value)) FF_TRAP();
             sum += value;
         }
