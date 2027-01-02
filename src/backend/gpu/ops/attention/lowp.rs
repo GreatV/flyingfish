@@ -268,8 +268,8 @@ pub(crate) fn rope_launch(rows: usize, heads: usize) -> Result<LaunchConfig> {
 
 pub(crate) fn k_channel_mean_launch(heads: usize) -> Result<LaunchConfig> {
     Ok(LaunchConfig {
-        grid_dim: (u32::try_from(heads)?, 1, 1),
-        block_dim: (128, 1, 1),
+        grid_dim: (4, u32::try_from(heads)?, 1),
+        block_dim: (32, 1, 1),
         shared_mem_bytes: 0,
     })
 }

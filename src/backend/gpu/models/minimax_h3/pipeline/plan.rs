@@ -147,32 +147,40 @@ pub(super) fn transformer_source(
     }
 }
 
-pub(super) fn separate_updates(
+pub(super) fn fused_update_route(
     arch: &crate::backend::setup::DeviceArchitecture,
     spec: &H3Spec,
     rank: usize,
     dense: bool,
     gguf: bool,
     lowp: bool,
-) -> Option<&'static str> {
+) -> (bool, bool, &'static str) {
     use crate::backend::setup::DeviceArchitecture::Cuda;
     match arch {
-        _ if gguf => Some("gguf"),
-        _ if spec.int8_convrot.is_some() || !dense => Some("int8"),
-        _ if rank == 0 => Some("no_lora"),
-        _ if lowp => Some("low_precision_attention"),
-        Cuda(80 | 86 | 89)
-            if spec.head_dim == 128
+        _ if gguf => (false, false, "gguf"),
+        _ if spec.int8_convrot.is_some() || !dense => (false, false, "int8"),
+        _ if rank == 0 => (false, false, "no_lora"),
+        _ if lowp && !matches!(arch, Cuda(89)) => (false, false, "low_precision_attention"),
+        Cuda(80 | 86 | 89) if spec.ffn.is_multiple_of(64) && rank.is_multiple_of(8) => {
+            if lowp {
+                (false, true, "sm89_bf16_lowp")
+            } else if spec.head_dim == 128
                 && spec.rope_freq_dim > 0
                 && spec.rope_freq_dim <= spec.head_dim / 6
                 && (6 * spec.rope_freq_dim).is_multiple_of(16)
-                && spec.ffn.is_multiple_of(64)
-                && rank.is_multiple_of(8) =>
-        {
-            None
+            {
+                let reason = match arch {
+                    Cuda(80) => "sm80_bf16",
+                    Cuda(86) => "sm86_bf16",
+                    _ => "sm89_bf16",
+                };
+                (true, true, reason)
+            } else {
+                (false, false, "unsupported_shape")
+            }
         }
-        Cuda(80 | 86 | 89) => Some("unsupported_shape"),
-        _ => Some("unqualified_arch"),
+        Cuda(80 | 86 | 89) => (false, false, "unsupported_shape"),
+        _ => (false, false, "unqualified_arch"),
     }
 }
 
@@ -253,7 +261,7 @@ pub(super) fn prepare_transformer(
         ),
         choose,
     )?;
-    let reason = separate_updates(
+    let (fuse_qkv, fuse_ffn, reason) = fused_update_route(
         &device.info.arch,
         spec,
         rank,
@@ -261,14 +269,13 @@ pub(super) fn prepare_transformer(
         gguf.is_some(),
         low_precision_attention,
     );
-    let path = if reason.is_some() {
-        "separate"
+    let path = if fuse_ffn {
+        dit.work.bind_fused_updates(device, fuse_qkv)?;
+        if fuse_qkv { "fused" } else { "fused_ffn" }
     } else {
-        dit.work.bind_fused_updates(device)?;
-        "fused"
+        "separate"
     };
     if crate::backend::diagnostics_enabled() {
-        let reason = reason.map_or_else(|| format!("sm{}_bf16", device.info.arch), str::to_owned);
         eprintln!(
             "{}",
             serde_json::json!({"h3_lora_plan":{"path":path,"reason":reason}})

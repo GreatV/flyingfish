@@ -669,63 +669,108 @@ fn host_k_quant(
 #[test]
 #[ignore = "requires CUDA"]
 fn k_quantize_parallel_matches_channel_mean() -> Result<()> {
-    let (rows, heads, dim) = (80usize, 2usize, super::DIM);
+    let dim = super::DIM;
     let device = Device::new(0)?;
     let s = &device.stream;
     let module = crate::backend::gpu::cubin::module(&device.ctx, "lowp_attention")?;
     let mean_fn = module.load_function("lowp_k_channel_mean")?;
     let quant_fn = module.load_function("lowp_k_quantize_i8")?;
-    for mean_center in [1i32, 0] {
+    let fill = |rows: usize, heads: usize| {
         let mut k = vec![bf16::from_f32(0.0); rows * heads * dim];
         for head in 0..heads {
             for row in 0..rows {
+                let scale = if row < 8 {
+                    32.0f32
+                } else if row < rows / 2 {
+                    0.5f32
+                } else {
+                    0.03125f32
+                };
                 for channel in 0..dim {
-                    let value = ((row * 3 + channel + head * 5) % 7) as f32;
+                    let bias = (((head * 131 + channel * 17) % 19) as isize - 9) as f32 * 0.25;
+                    let value =
+                        bias + scale * (((row * 3 + channel * 7 + head * 11) as f32) * 0.017).sin();
                     k[(head * rows + row) * dim + channel] = bf16::from_f32(value);
                 }
             }
         }
-        let (expect_i8, expect_scale, expect_mean) = host_k_quant(&k, rows, heads, mean_center);
-        let k_d = s.clone_htod(&k)?;
-        let dst = s.alloc_zeros::<i8>(k.len())?;
-        let scale = s.alloc_zeros::<f32>(heads * rows)?;
-        let mean = s.alloc_zeros::<f32>(heads * dim)?;
-        let rows_i = i32::try_from(rows)?;
-        let heads_i = i32::try_from(heads)?;
-        unsafe {
-            s.launch_builder(&mean_fn)
-                .arg(&k_d)
-                .arg(&mean)
-                .arg(&rows_i)
-                .arg(&heads_i)
-                .arg(&mean_center)
-                .launch(super::k_channel_mean_launch(heads)?)?;
-            s.launch_builder(&quant_fn)
-                .arg(&k_d)
-                .arg(&dst)
-                .arg(&scale)
-                .arg(&mean)
-                .arg(&rows_i)
-                .arg(&heads_i)
-                .arg(&mean_center)
-                .launch(super::k_quantize_launch(rows, heads)?)?;
+        k
+    };
+    for &rows in &[1usize, 31, 32, 64, 65, 80, 1025] {
+        let heads = 2usize;
+        let k = fill(rows, heads);
+        for mean_center in [1i32, 0] {
+            let (expect_i8, expect_scale, expect_mean) = host_k_quant(&k, rows, heads, mean_center);
+            let k_d = s.clone_htod(&k)?;
+            let dst = s.alloc_zeros::<i8>(k.len())?;
+            let scale = s.alloc_zeros::<f32>(heads * rows)?;
+            let mean = s.alloc_zeros::<f32>(heads * dim)?;
+            let rows_i = i32::try_from(rows)?;
+            let heads_i = i32::try_from(heads)?;
+            unsafe {
+                s.launch_builder(&mean_fn)
+                    .arg(&k_d)
+                    .arg(&mean)
+                    .arg(&rows_i)
+                    .arg(&heads_i)
+                    .arg(&mean_center)
+                    .launch(super::k_channel_mean_launch(heads)?)?;
+                s.launch_builder(&quant_fn)
+                    .arg(&k_d)
+                    .arg(&dst)
+                    .arg(&scale)
+                    .arg(&mean)
+                    .arg(&rows_i)
+                    .arg(&heads_i)
+                    .arg(&mean_center)
+                    .launch(super::k_quantize_launch(rows, heads)?)?;
+            }
+            let got_i8 = s.clone_dtoh(&dst)?;
+            let got_scale = s.clone_dtoh(&scale)?;
+            let got_mean = s.clone_dtoh(&mean)?;
+            ensure!(
+                got_i8 == expect_i8
+                    && got_scale.len() == expect_scale.len()
+                    && got_scale
+                        .iter()
+                        .zip(&expect_scale)
+                        .all(|(a, b)| a.to_bits() == b.to_bits())
+                    && got_mean
+                        .iter()
+                        .zip(&expect_mean)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                "parallel k quant differs from row-order channel mean rows={rows} mean_center={mean_center}"
+            );
+            if rows == 1025 && mean_center == 1 {
+                let mut swapped = k.clone();
+                for head in 0..heads {
+                    let r0 = head * rows * dim;
+                    let r1 = (head * rows + rows - 1) * dim;
+                    for channel in 0..dim {
+                        swapped.swap(r0 + channel, r1 + channel);
+                    }
+                }
+                let sw_d = s.clone_htod(&swapped)?;
+                let sw_mean = s.alloc_zeros::<f32>(heads * dim)?;
+                unsafe {
+                    s.launch_builder(&mean_fn)
+                        .arg(&sw_d)
+                        .arg(&sw_mean)
+                        .arg(&rows_i)
+                        .arg(&heads_i)
+                        .arg(&mean_center)
+                        .launch(super::k_channel_mean_launch(heads)?)?;
+                }
+                let got_sw = s.clone_dtoh(&sw_mean)?;
+                ensure!(
+                    got_sw
+                        .iter()
+                        .zip(&got_mean)
+                        .any(|(a, b)| a.to_bits() != b.to_bits()),
+                    "row-swap negative control did not change row-order FP32 mean"
+                );
+            }
         }
-        let got_i8 = s.clone_dtoh(&dst)?;
-        let got_scale = s.clone_dtoh(&scale)?;
-        let got_mean = s.clone_dtoh(&mean)?;
-        ensure!(
-            got_i8 == expect_i8
-                && got_scale.len() == expect_scale.len()
-                && got_scale
-                    .iter()
-                    .zip(&expect_scale)
-                    .all(|(a, b)| a.to_bits() == b.to_bits())
-                && got_mean
-                    .iter()
-                    .zip(&expect_mean)
-                    .all(|(a, b)| a.to_bits() == b.to_bits()),
-            "parallel k quant differs from the row-order channel mean mean_center={mean_center}"
-        );
     }
     Ok(())
 }
@@ -1374,7 +1419,8 @@ fn lowp_capability_and_launch_guards() -> Result<()> {
     ensure!(
         launch.grid_dim == (590, 56, 1)
             && launch.block_dim == (128, 1, 1)
-            && mean.grid_dim == (56, 1, 1),
+            && mean.grid_dim == (4, 56, 1)
+            && mean.block_dim == (32, 1, 1),
         "k quant grid {:?} mean {:?}",
         launch.grid_dim,
         mean.grid_dim
@@ -1404,6 +1450,7 @@ fn lowp_attention_cubin_resources() -> Result<()> {
             "attention_lowp_d128_fp16",
             "lowp_quantize_v_e4m3",
             "lowp_pack_v",
+            "lowp_k_channel_mean",
         ] {
             let required = matches!(
                 (name, sm),
@@ -1411,8 +1458,9 @@ fn lowp_attention_cubin_resources() -> Result<()> {
                     | ("attention_lowp_d128_fp16", 80 | 86 | 89 | 90 | 120 | 121)
                     | ("lowp_quantize_v_e4m3", 89 | 90 | 120 | 121)
                     | ("lowp_pack_v", 89)
+                    | ("lowp_k_channel_mean", _)
             );
-            let trap = sm == 75 && name != "lowp_pack_v";
+            let trap = sm == 75 && !matches!(name, "lowp_pack_v" | "lowp_k_channel_mean");
             match function_resources(&dump, name).ok() {
                 Some((reg, stack, local)) => {
                     ensure!(

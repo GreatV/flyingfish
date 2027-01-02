@@ -2994,32 +2994,57 @@ fn fused_updates_require_dense_lora_and_in_head_rotary() -> Result<()> {
         "../../../../../../tests/data/minimax-h3-transformer-config.json"
     ))?)?;
     let route = |sm, spec: &H3Spec, rank, dense, gguf, lowp| {
-        plan::separate_updates(&Cuda(sm), spec, rank, dense, gguf, lowp)
+        plan::fused_update_route(&Cuda(sm), spec, rank, dense, gguf, lowp)
     };
-    for sm in [80, 86, 89] {
-        assert_eq!(route(sm, &spec, 128, true, false, false), None);
+    for (sm, reason) in [(80, "sm80_bf16"), (86, "sm86_bf16"), (89, "sm89_bf16")] {
+        assert_eq!(
+            route(sm, &spec, 128, true, false, false),
+            (true, true, reason)
+        );
+    }
+    for sm in [80, 86] {
+        assert_eq!(
+            route(sm, &spec, 128, true, false, true),
+            (false, false, "low_precision_attention")
+        );
     }
     assert_eq!(
-        route(90, &spec, 128, true, false, false),
-        Some("unqualified_arch")
-    );
-    assert_eq!(route(89, &spec, 0, true, false, false), Some("no_lora"));
-    assert_eq!(route(89, &spec, 128, true, true, false), Some("gguf"));
-    assert_eq!(
         route(89, &spec, 128, true, false, true),
-        Some("low_precision_attention")
+        (false, true, "sm89_bf16_lowp")
     );
-    assert_eq!(route(89, &spec, 128, false, false, false), Some("int8"));
+    assert_eq!(
+        route(90, &spec, 128, true, false, false),
+        (false, false, "unqualified_arch")
+    );
+    assert_eq!(
+        route(89, &spec, 0, true, false, false),
+        (false, false, "no_lora")
+    );
+    assert_eq!(
+        route(89, &spec, 128, true, true, false),
+        (false, false, "gguf")
+    );
+    assert_eq!(
+        route(89, &spec, 128, false, false, false),
+        (false, false, "int8")
+    );
     spec.int8_convrot = Some((128, Default::default()));
-    assert_eq!(route(89, &spec, 128, true, false, false), Some("int8"));
+    assert_eq!(
+        route(89, &spec, 128, true, false, false),
+        (false, false, "int8")
+    );
     spec.int8_convrot = None;
     spec.rope_freq_dim = 24;
     for sm in [80, 86, 89] {
         assert_eq!(
             route(sm, &spec, 128, true, false, false),
-            Some("unsupported_shape")
+            (false, false, "unsupported_shape")
         );
     }
+    assert_eq!(
+        route(89, &spec, 128, true, false, true),
+        (false, true, "sm89_bf16_lowp")
+    );
     Ok(())
 }
 

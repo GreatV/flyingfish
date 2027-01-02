@@ -246,7 +246,8 @@ pub(crate) struct BlockWork {
     rank: usize,
     pub(super) chunk: usize,
     fixed_lora: bool,
-    fused_updates: Option<[CudaFunction; 2]>,
+    fused_qkv: Option<CudaFunction>,
+    fused_ffn: Option<CudaFunction>,
     pub(super) product: [[ProductKernel; 2]; FF_OUT + 1],
     rotate: [Option<RotatePlan>; FF_OUT + 1],
     rotate_fused_down: Option<RotatePlan>,
@@ -377,12 +378,12 @@ impl BlockWork {
         rows_view(&self.attention_kv, s, offset, rows, width, width)
     }
 
-    pub(super) fn bind_fused_updates(&mut self, d: &Device) -> Result<()> {
+    pub(super) fn bind_fused_updates(&mut self, d: &Device, qkv: bool) -> Result<()> {
         let module = cubin::module(&d.ctx, "gemm_skinny")?;
-        self.fused_updates = Some([
-            module.load_function("rounded_update_rms_rotary_qkv")?,
-            module.load_function("rounded_update_silu_mul")?,
-        ]);
+        self.fused_qkv = qkv
+            .then(|| module.load_function("rounded_update_rms_rotary_qkv"))
+            .transpose()?;
+        self.fused_ffn = Some(module.load_function("rounded_update_silu_mul")?);
         Ok(())
     }
 
@@ -1014,7 +1015,8 @@ impl BlockWork {
             #[cfg(test)]
             normed_probe: Vec::new(),
             fixed_lora: false,
-            fused_updates: None,
+            fused_qkv: None,
+            fused_ffn: None,
             product: [[ProductKernel::NFast; 2]; FF_OUT + 1],
             rotate: [None; FF_OUT + 1],
             rotate_fused_down: None,
@@ -1958,7 +1960,7 @@ pub(super) fn block_forward_tail<const LORA: bool>(
     } else {
         hidden_norm(&w.norm1, 0, 1)?;
     }
-    let q_base = if work.fused_updates.is_some() {
+    let q_base = if work.fused_qkv.is_some() {
         ensure!(
             LORA && modulation.is_some() && work.lowp.is_none() && work.rank == r,
             "fused LoRA block mismatch"
@@ -1969,7 +1971,7 @@ pub(super) fn block_forward_tail<const LORA: bool>(
     };
     if apply_shared_qkv(c, w, work, scratch)? {
         ensure!(
-            work.fused_updates.is_none(),
+            work.fused_qkv.is_none(),
             "shared INT8 QKV cannot feed fused LoRA"
         );
     } else {
@@ -2002,14 +2004,14 @@ pub(super) fn block_forward_tail<const LORA: bool>(
         {
             let b = matrix(b, s, width, r)?;
             let x = rows_view(&work.lora, s, i * r, rows, r, 3 * r)?;
-            if work.fused_updates.is_some() {
+            if work.fused_qkv.is_some() {
                 BlockKernels::update_grid(true, b, x, &TensorMut(out), lora_scale)?;
                 weights[i] = b.ptr;
             } else {
                 kernels.lora_update(s, b, x, &mut TensorMut(out), lora_scale)?;
             }
         }
-        if let Some([qkv, _]) = &work.fused_updates {
+        if let Some(qkv) = &work.fused_qkv {
             let heads = u32::try_from(spec.heads)?;
             let cfg = LaunchConfig {
                 grid_dim: (heads, u32::try_from(rows.div_ceil(64))?, 3),
@@ -2056,7 +2058,7 @@ pub(super) fn block_forward_tail<const LORA: bool>(
             (i32::try_from(rotary_width)?, rotary_table),
         )?;
     } else {
-        if work.fused_updates.is_none() {
+        if work.fused_qkv.is_none() {
             ensure!(
                 spec.head_dim > 0 && spec.head_dim <= 256 && spec.head_dim.is_multiple_of(8),
                 "H3 query head_dim {} is not a multiple of 8 within 256",
@@ -2303,9 +2305,7 @@ pub(super) fn ffn_forward<const SHIFT_INPUT: bool, const LORA: bool>(
                 &mut work.lora,
                 work.hidden.prefix_rows(u32::try_from(n)?)?,
                 work.fixed_lora,
-                work.fused_updates
-                    .as_ref()
-                    .map(|[_, gate]| (gate, work.gated)),
+                work.fused_ffn.as_ref().map(|gate| (gate, work.gated)),
             )?;
         }
         let output = rows_view(&work.normed, s, start * h, n, h, h)?;
@@ -2343,7 +2343,7 @@ pub(super) fn ffn_forward<const SHIFT_INPUT: bool, const LORA: bool>(
             continue;
         }
         let cfg = ops::silu_mul_grid(n, f, hidden, gated)?;
-        if !LORA || work.fused_updates.is_none() {
+        if !LORA || work.fused_ffn.is_none() {
             c.kernels
                 .prepare_fp16_store(s, &c.kernels.act_module, "act")?;
             unsafe {
