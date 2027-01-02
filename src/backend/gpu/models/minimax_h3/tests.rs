@@ -568,6 +568,23 @@ fn ffn_plan_derives_half_alias_on_4090_and_full_alias_on_16gb_from_sensed_bandwi
         504_000_000_000.0,
     );
     let profile_half = FfnBlockProfile::from_manifest(&spec, &manifest, 0, &half_bw)?;
+    let (sv, mv) = (
+        FfnBlockProfile::image_visits::<usize>(16, &[]),
+        FfnBlockProfile::image_visits(16, &[7]),
+    );
+    assert_eq!((sv, mv), (16, 0));
+    #[cfg(feature = "rocm")]
+    {
+        let (ps, pm) = (profile_half.with_visits(sv), profile_half.with_visits(mv));
+        let sh = crate::backend::setup::LinearShape {
+            rows: 4_103,
+            output: 28_672,
+            input: 5_376,
+        };
+        let rt = (59.392e12, 256e9);
+        assert!(Blas::row_family_gemm_ex_worth(sh, ps.visits * 42, 1.0, rt));
+        assert!(!Blas::row_family_gemm_ex_worth(sh, pm.visits * 42, 1.0, rt));
+    }
     let ratio = (profile_half.reload_seconds(25) - profile_half.reload_seconds(1))
         / (profile_4090.reload_seconds(25) - profile_4090.reload_seconds(1));
     assert!((ratio - 2.0).abs() < 1e-12);
@@ -868,6 +885,33 @@ fn refiner_block_runs_on_skinny_text_rows_gpu() -> Result<()> {
             output.iter().all(|v| v.to_f32().is_finite()),
             "rows={rows}: non-finite refiner output"
         );
+        if rows == 17 {
+            let bufs = [
+                (work.gated.ptr, work.gated.span_bytes as usize),
+                (pointer(&work.normed, s), work.normed.len() * 2),
+                (work.hidden.ptr, work.hidden.span_bytes as usize),
+            ];
+            for (p, n) in bufs {
+                unsafe { crate::backend::gpu::copy::memset_bytes(p, 0xff, n, s)? };
+            }
+            let fp16 = device.info.arch.fp16_stored_half();
+            let mut x2 = upload_runtime_half(s, fp16, "block_hidden", &input)?;
+            block_forward::<true>(
+                &context,
+                &mut flash,
+                &weights,
+                &Conditioning::Plain,
+                &mut x2,
+                &mut work,
+            )?;
+            let got2 = s.clone_dtoh(&x2)?;
+            let eq = got2.len() == output.len()
+                && got2
+                    .iter()
+                    .zip(&output)
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+            ensure!(eq, "DEFECT BlockWork scratch poison leaked");
+        }
         println!("H3_REFINER_SKINNY rows={rows} finite=true");
     }
     Ok(())

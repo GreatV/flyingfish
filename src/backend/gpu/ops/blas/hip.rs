@@ -335,6 +335,14 @@ impl Drop for Handles {
     }
 }
 
+fn row_family_gemm_ex_eligible(arch: &str, padded: bool) -> bool {
+    arch == "gfx1151" && !padded
+}
+
+fn row_family_gemm_ex_dispatch(gemm_ex: bool, padded: bool, alpha: f32, beta: f32) -> bool {
+    gemm_ex && !padded && alpha == 1.0 && beta == 0.0
+}
+
 #[derive(Clone, Copy)]
 enum RowFamily {
     Library { algorithm: Algorithm, index: i32 },
@@ -416,6 +424,7 @@ pub struct Blas {
     row_invariant_64x128_bk64_pad: Option<CudaFunction>,
     row_invariant_128x64_bk64_pad: Option<CudaFunction>,
     row_invariant_pitched: Option<CudaFunction>,
+    row_repeat_bit_equal: Option<CudaFunction>,
     bias_add: Option<CudaFunction>,
     rounded_output: RefCell<Option<CudaSlice<f32>>>,
     fp8: Option<crate::backend::gpu::ops::linear::Fp8Ops>,
@@ -424,6 +433,7 @@ pub struct Blas {
     pitched_b: RefCell<BTreeMap<PitchedBinding, Arc<Plan>>>,
     row_families: RefCell<BTreeMap<(usize, usize), RowFamily>>,
     family_plans: RefCell<BTreeMap<LinearShape, Option<Arc<Plan>>>>,
+    row_family_gemm_ex: RefCell<BTreeMap<LinearShape, bool>>,
     invariant_families: RefCell<BTreeMap<InvariantFamilyKey, RowFamily>>,
     runtime: Option<std::path::PathBuf>,
 }
@@ -466,6 +476,7 @@ impl Blas {
             row_invariant_64x128_bk64_pad,
             row_invariant_128x64_bk64_pad,
             row_invariant_pitched,
+            row_repeat_bit_equal,
         ) = if stream.context().supports_wmma() {
             let module = crate::backend::gpu::cubin::module(stream.context(), "gemm_skinny")?;
             let function = module.load_function("gemm_skinny_bf16")?;
@@ -504,9 +515,12 @@ impl Blas {
                             .context("pitched WMMA resource qualification")
                     })
                     .transpose()?,
+                (identity.architecture == "gfx1151")
+                    .then(|| qualify_tile("row_repeat_bit_equal_bf16", 256)?.context("comparator"))
+                    .transpose()?,
             )
         } else {
-            (None, None, None, None, None, None, None)
+            (None, None, None, None, None, None, None, None)
         };
         let mut result = Self {
             handles: Arc::new(Handles {
@@ -525,6 +539,7 @@ impl Blas {
             row_invariant_64x128_bk64_pad,
             row_invariant_128x64_bk64_pad,
             row_invariant_pitched,
+            row_repeat_bit_equal,
             bias_add: None,
             rounded_output: RefCell::new(None),
             fp8: None,
@@ -533,6 +548,7 @@ impl Blas {
             pitched_b: RefCell::new(BTreeMap::new()),
             row_families: RefCell::new(BTreeMap::new()),
             family_plans: RefCell::new(BTreeMap::new()),
+            row_family_gemm_ex: RefCell::new(BTreeMap::new()),
             invariant_families: RefCell::new(BTreeMap::new()),
             runtime: None,
         };
@@ -1332,22 +1348,31 @@ impl Blas {
         Ok(plan)
     }
 
-    fn fill_tiled_bf16(&self, seed_dev: &CudaSlice<bf16>, len: usize) -> Result<CudaSlice<bf16>> {
-        let mut out = self.stream.alloc_zeros::<bf16>(len)?;
+    fn fill_tiled_bf16_ptr(&self, seed_dev: &CudaSlice<bf16>, dst: u64, len: usize) -> Result<()> {
+        ensure!(!seed_dev.is_empty() || len == 0, "empty HIP tile seed");
         let (src, _gs) = seed_dev.device_ptr(&self.stream);
-        let (dst, _gd) = out.device_ptr_mut(&self.stream);
-        let tile = seed_dev.len();
-        for off in (0..len).step_by(tile) {
-            let n = tile.min(len - off);
-            unsafe {
+        let mut copied = seed_dev.len().min(len);
+        unsafe {
+            self.stream
+                .copy_raw(dst, src, copied * size_of::<bf16>(), 3)?;
+            while copied < len {
+                let n = copied.min(len - copied);
                 self.stream.copy_raw(
-                    dst + (off * size_of::<bf16>()) as u64,
-                    src,
+                    dst + (copied * size_of::<bf16>()) as u64,
+                    dst,
                     n * size_of::<bf16>(),
                     3,
                 )?;
+                copied += n;
             }
         }
+        Ok(())
+    }
+
+    fn fill_tiled_bf16(&self, seed_dev: &CudaSlice<bf16>, len: usize) -> Result<CudaSlice<bf16>> {
+        let mut out = unsafe { self.stream.alloc::<bf16>(len)? };
+        let (dst, _gd) = out.device_ptr_mut(&self.stream);
+        self.fill_tiled_bf16_ptr(seed_dev, dst, len)?;
         Ok(out)
     }
 
@@ -1373,7 +1398,7 @@ impl Blas {
                 )
             },
             DenseBackend::RowInvariant => {
-                self.launch_row_invariant_wmma(shape, ptrs, [1.0, 0.0], 0, 0, None)
+                self.launch_row_invariant_wmma([shape, shape], ptrs, [1.0, 0.0], 0, 0, None)
             }
         }
     }
@@ -1908,7 +1933,7 @@ impl Blas {
                 LinearBiasMode::AfterOutputRound => 2,
             };
             return self.launch_row_invariant_wmma(
-                shape,
+                [shape, shape],
                 [weight.ptr, input.ptr, output.0.ptr],
                 [1.0, 0.0],
                 bias.ptr,
@@ -2024,7 +2049,7 @@ impl Blas {
             .context("HIP fixed linear shape not prepared")?;
         if plan.row_invariant {
             return self.launch_row_invariant_wmma(
-                shape,
+                [shape, shape],
                 [w.ptr, x.ptr, y.0.ptr],
                 [1.0, 0.0],
                 0,
@@ -2746,12 +2771,12 @@ impl Blas {
     }
 
     fn row_family_waves(&self, shape: LinearShape) -> Result<f64> {
-        let cu = positive_compute_units(self.stream.context().properties.compute_units)?;
         let blocks = shape
             .output
             .div_ceil(64)
             .checked_mul(shape.rows.div_ceil(64))
-            .context("HIP row-family grid block count overflow")?;
+            .context("HIP row-family grid overflow")?;
+        let cu = positive_compute_units(self.stream.context().properties.compute_units)?;
         Ok(blocks as f64 / cu as f64)
     }
 
@@ -2848,18 +2873,170 @@ impl Blas {
         Ok(())
     }
 
+    fn row_family_wmma_label(&self, s: LinearShape) -> &'static str {
+        if self.row_family_gemm_ex.borrow().get(&s) == Some(&true) {
+            "hipblasGemmEx"
+        } else {
+            "gemm_bf16_row_invariant"
+        }
+    }
+
+    fn compare_row_repeat_bf16(
+        &self,
+        full_ptr: u64,
+        period_ref: &CudaSlice<bf16>,
+        [rows, cols, period]: [usize; 3],
+    ) -> Result<[u64; 3]> {
+        let f = self.row_repeat_bit_equal.as_ref().context("comparator")?;
+        let s = &self.stream;
+        let mut stats = s.alloc_zeros::<u64>(3)?;
+        let [rp, sp] = [period_ref.device_ptr(s).0, stats.device_ptr_mut(s).0];
+        let [r, c, p] = [rows as u64, cols as u64, period as u64];
+        let cfg = LaunchConfig {
+            grid_dim: (cols.div_ceil(256).min(64) as u32, rows.min(64) as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut b = s.launch_builder(f);
+        b.arg(&full_ptr).arg(&rp).arg(&r).arg(&c).arg(&p).arg(&sp);
+        unsafe { b.launch(cfg)? };
+        let h = s.clone_dtoh(&stats)?;
+        Ok([h[0], h[1], h[2]])
+    }
+
+    pub(crate) fn row_family_gemm_ex_worth(
+        s: LinearShape,
+        launches: usize,
+        wave_cost: f64,
+        (peak, bw): (f64, f64),
+    ) -> bool {
+        if launches == 0 || peak <= 0.0 || bw <= 0.0 || !wave_cost.is_finite() {
+            return false;
+        }
+        let t_call = (2.0 * s.rows as f64 * s.output as f64 * s.input as f64 * wave_cost) / peak;
+        let t_ref = t_call * (s.rows.min(2048) as f64 / s.rows as f64);
+        let bytes = (2 * (s.output * s.input + s.rows * s.input) + 4 * s.rows * s.output) * 2;
+        0.05 * t_call * launches as f64 >= 10.0 * (t_call + t_ref + bytes as f64 / bw + 0.020)
+    }
+
+    pub(crate) fn qualify_row_family_gemm_ex(
+        &self,
+        shape: LinearShape,
+        launches: usize,
+        rates: (f64, f64),
+        scratch: Option<[(u64, usize); 3]>,
+    ) -> Result<bool> {
+        let (r, o, k) = (shape.rows, shape.output, shape.input);
+        checked_dims(r, o, k)?;
+        let fam = self.row_families.borrow().get(&(o, k)).copied();
+        let ok = matches!(fam, Some(RowFamily::Wmma))
+            && row_family_gemm_ex_eligible(&self.identity.architecture, self.pad_ffn_input(o, k));
+        let wc = wave_multiplier(self.row_family_waves(shape)?)?;
+        if !ok || !Self::row_family_gemm_ex_worth(shape, launches, wc, rates) {
+            return Ok(false);
+        }
+        if let Some(&ok) = self.row_family_gemm_ex.borrow().get(&shape) {
+            return Ok(ok);
+        }
+        let s = &self.stream;
+        s.require_eager("HIP GemmEx qual")?;
+        s.context().bind_to_thread()?;
+        let disjoint = scratch.is_none_or(|b| {
+            [(0, 1), (0, 2), (1, 2)].into_iter().all(|(i, j)| {
+                let ((a, al), (c, cl)) = (b[i], b[j]);
+                a == 0 || c == 0 || a + al as u64 <= c || c + cl as u64 <= a
+            })
+        });
+        ensure!(disjoint, "HIP GemmEx scratch overlap");
+        let (mut owned, mut ptrs, mut reused) = (Vec::new(), [0u64; 3], true);
+        for (i, &elems) in [o * k, r * k, r * o].iter().enumerate() {
+            if let Some((p, span)) = scratch.map(|b| b[i])
+                && p != 0
+                && p.is_multiple_of(256)
+                && span >= elems * 2
+            {
+                ptrs[i] = p;
+            } else {
+                reused = false;
+                let mut buf = unsafe { s.alloc::<bf16>(elems)? };
+                ptrs[i] = buf.device_ptr_mut(s).0;
+                owned.push(buf);
+            }
+        }
+        let (period, ref_rows) = (r.min(64), r.min(2048));
+        let (ws, xa, _) = super::row_invariance_inputs(false, o.min(384), k, [period, 0]);
+        self.fill_tiled_bf16_ptr(&s.clone_htod(&ws)?, ptrs[0], o * k)?;
+        self.fill_tiled_bf16_ptr(&s.clone_htod(&xa)?, ptrs[1], r * k)?;
+        let (ev0, ev1) = (s.context().new_event(None)?, s.context().new_event(None)?);
+        let time = |f: &dyn Fn() -> Result<()>| -> Result<f64> {
+            ev0.record(s)?;
+            f()?;
+            ev1.record(s)?;
+            ev1.synchronize()?;
+            let ms = f64::from(ev0.elapsed_ms(&ev1)?);
+            ensure!(ms.is_finite() && ms > 0.0, "HIP qual timing: {ms}");
+            Ok(ms)
+        };
+        let rsh = [
+            shape,
+            LinearShape {
+                rows: ref_rows,
+                ..shape
+            },
+        ];
+        let wmma_ref_ms =
+            time(&|| self.launch_row_invariant_wmma(rsh, ptrs, [1.0, 0.0], 0, 0, None))?;
+        // Extrapolate from ref_rows <= 2048 with 0.98 factor.
+        let scale = if ref_rows < r {
+            r as f64 / ref_rows as f64 * 0.98
+        } else {
+            1.0
+        };
+        let (wmma_ms, mut rh) = (wmma_ref_ms * scale, vec![bf16::ZERO; period * o]);
+        unsafe { s.copy_raw(rh.as_mut_ptr() as u64, ptrs[2], rh.len() * 2, 2)? };
+        s.synchronize()?;
+        let ok_ref = crate::format::tensors::first_nonfinite_half(&rh, false).is_none()
+            && rh.iter().any(|v| v.to_f32() != 0.0);
+        ensure!(ok_ref, "HIP WMMA qual ref invalid");
+        let y_ref = s.clone_htod(&rh)?;
+        unsafe { s.memset_bytes(ptrs[2], 0xff, r * o * 2)? };
+        let run_ex = || self.launch_dense_candidate(shape, DenseBackend::GemmEx, None, ptrs);
+        let ms1 = time(&run_ex)?;
+        let [diffs, nf, nz] = self.compare_row_repeat_bf16(ptrs[2], &y_ref, [r, o, period])?;
+        ensure!(
+            nf == 0 && nz > 0,
+            "HIP GemmEx qual invalid: nf={nf} nz={nz}"
+        );
+        let (use_ex, ex_ms) = if diffs != 0 || ms1 <= 0.95 * wmma_ms {
+            (diffs == 0, ms1)
+        } else {
+            let ms2 = time(&run_ex)?;
+            (ms2 <= 0.95 * wmma_ms, ms2)
+        };
+        self.row_family_gemm_ex.borrow_mut().insert(shape, use_ex);
+        if crate::backend::diagnostics_enabled() {
+            let sel = self.row_family_wmma_label(shape);
+            eprintln!(
+                "{}",
+                serde_json::json!({"hip_row_family_gemm_ex": {
+                    "rows": r, "output": o, "input": k, "selected": sel, "bit_exact": diffs == 0,
+                    "ref_rows": ref_rows, "reused_scratch": reused,
+                    "wmma_ref_ms": wmma_ref_ms, "wmma_ms": wmma_ms, "gemmex_ms": ex_ms
+                }})
+            );
+        }
+        Ok(use_ex)
+    }
+
     #[cfg(test)]
     pub(crate) fn row_family_identity(&self, shape: LinearShape) -> Result<String> {
         let plans = self.family_plans.borrow();
-        let plan = plans.get(&shape).context("row family plan missing")?;
-        match plan {
+        match plans.get(&shape).context("row family plan missing")? {
             Some(lt) => Ok(format!(
                 "hipblaslt:{}",
-                lt.choice
-                    .algorithm
-                    .context("row family algorithm index missing")?
+                lt.choice.algorithm.context("row family algo")?
             )),
-            None => Ok("gemm_bf16_row_invariant".to_owned()),
+            None => Ok(self.row_family_wmma_label(shape).to_owned()),
         }
     }
 
@@ -2873,28 +3050,22 @@ impl Blas {
         if self.family_plans.borrow().contains_key(&shape) {
             return Ok(());
         }
-        match family {
-            RowFamily::Library { algorithm, index } => {
-                let plan = Arc::new(self.build_fixed_lt_plan(
-                    shape,
-                    (algorithm, index),
-                    None,
-                    false,
-                    &[0.0, 1.0],
-                )?);
-                self.family_plans.borrow_mut().insert(shape, Some(plan));
-            }
-            RowFamily::Wmma => {
-                let [max_grid_x, max_grid_y, _] =
-                    crate::backend::gpu::max_grid_dim(self.stream.context())?;
-                ensure!(
-                    shape.output.div_ceil(64) <= max_grid_x as usize
-                        && shape.rows.div_ceil(64) <= max_grid_y as usize,
-                    "HIP row-family grid exceeds device limit for {shape:?}"
-                );
-                self.family_plans.borrow_mut().insert(shape, None);
-            }
-        }
+        let plan =
+            match family {
+                RowFamily::Library { algorithm, index } => Some(Arc::new(
+                    self.build_fixed_lt_plan(shape, (algorithm, index), None, false, &[0.0, 1.0])?,
+                )),
+                RowFamily::Wmma => {
+                    let [gx, gy, _] = crate::backend::gpu::max_grid_dim(self.stream.context())?;
+                    ensure!(
+                        shape.output.div_ceil(64) <= gx as usize
+                            && shape.rows.div_ceil(64) <= gy as usize,
+                        "HIP row-family grid exceeds device limit for {shape:?}"
+                    );
+                    None
+                }
+            };
+        self.family_plans.borrow_mut().insert(shape, plan);
         Ok(())
     }
 
@@ -2963,13 +3134,13 @@ impl Blas {
     ) -> Result<(f64, usize)> {
         if family {
             self.prepare_row_family(shape)?;
-            let plan = self
+            let lt_plan = self
                 .family_plans
                 .borrow()
                 .get(&shape)
                 .cloned()
                 .context("row family plan missing")?;
-            if let Some(lt) = plan {
+            if let Some(lt) = lt_plan {
                 let metrics = self.solution_metrics(shape, &lt.algorithm)?;
                 let waves = if lt.waves > 0.0 {
                     f64::from(lt.waves)
@@ -2991,13 +3162,14 @@ impl Blas {
                 return Ok((wave_multiplier(waves)?, metrics.reduction));
             }
             let waves = self.row_family_waves(shape)?;
+            let label = self.row_family_wmma_label(shape);
             if describe && crate::backend::diagnostics_enabled() {
                 eprintln!(
                     "{}",
                     serde_json::json!({"hipblaslt_plan":{
                         "rows": shape.rows, "output": shape.output, "input": shape.input,
                         "family": true, "algorithm": null,
-                        "solution": "gemm_bf16_row_invariant", "kernel": "gemm_bf16_row_invariant",
+                        "solution": label, "kernel": label,
                         "estimated_waves": waves, "workspace_bytes": 0
                     }})
                 );
@@ -3147,19 +3319,25 @@ impl Blas {
                 .cloned()
                 .context("accumulating family was not prepared")?;
             let padded = x_pitch != input as u64;
+            let gemm_ex =
+                lt_plan.is_none() && self.row_family_gemm_ex.borrow().get(&shape) == Some(&true);
             if padded {
                 ensure!(
-                    x_pitch == input as u64 + 128 && lt_plan.is_none(),
+                    x_pitch == input as u64 + 128 && lt_plan.is_none() && !gemm_ex,
                     "invalid X pitch"
                 );
                 x.validate()?;
             }
+            let ptrs = [weight.ptr, x.ptr, y.0.ptr];
             if let Some(plan) = lt_plan {
-                return self.launch_lt_plan(&plan, [weight.ptr, x.ptr, y.0.ptr], alpha, beta);
+                return self.launch_lt_plan(&plan, ptrs, alpha, beta);
+            }
+            if row_family_gemm_ex_dispatch(gemm_ex, padded, alpha, beta) {
+                return self.launch_dense_candidate(shape, DenseBackend::GemmEx, None, ptrs);
             }
             return self.launch_row_invariant_wmma(
-                shape,
-                [weight.ptr, x.ptr, y.0.ptr],
+                [shape, shape],
+                ptrs,
                 [alpha, beta],
                 0,
                 0,
@@ -3250,7 +3428,7 @@ impl Blas {
 
     fn launch_row_invariant_wmma(
         &self,
-        shape: LinearShape,
+        [tile_shape, shape]: [LinearShape; 2],
         pointers: [u64; 3],
         scale: [f32; 2],
         bias_ptr: u64,
@@ -3261,7 +3439,7 @@ impl Blas {
             let f = self.row_invariant_pitched.as_ref();
             (f.context("missing pitched WMMA")?, 128, 64, 256)
         } else {
-            self.select_row_invariant_tile(shape, pointers)?
+            self.select_row_invariant_tile(tile_shape, pointers)?
         };
         let [w, x, y] = pointers;
         let [alpha, beta] = scale;
@@ -3508,6 +3686,7 @@ impl Blas {
                     "kernel": kern,
                 }));
             } else {
+                let label = self.row_family_wmma_label(shape);
                 lt.push(serde_json::json!({
                     "rows": shape.rows,
                     "output": shape.output,
@@ -3517,8 +3696,8 @@ impl Blas {
                     "row_family": true,
                     "workspace_bytes": 0,
                     "waves": self.row_family_waves(shape)? as f32,
-                    "solution": "gemm_bf16_row_invariant",
-                    "kernel": "gemm_bf16_row_invariant",
+                    "solution": label,
+                    "kernel": label,
                 }));
             }
         }

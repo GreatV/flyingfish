@@ -657,7 +657,9 @@ pub(super) struct FfnBlockProfile {
     pub(super) reload_weight_bytes: f64,
     pub(super) peak_bf16_ops_s: f64,
     peak_int8_ops_s: f64,
-    memory_bytes_per_second: f64,
+    pub(super) memory_bytes_per_second: f64,
+    #[cfg(feature = "rocm")]
+    pub(super) visits: usize,
     pub(super) sms: usize,
     convrot_tile_m: usize,
     convrot_tile_n: usize,
@@ -778,10 +780,24 @@ impl FfnBlockProfile {
             peak_bf16_ops_s,
             peak_int8_ops_s,
             memory_bytes_per_second: info.memory_bytes_per_second,
+            #[cfg(feature = "rocm")]
+            visits: 0,
             sms: info.sms,
             convrot_tile_m: tile_m as usize,
             convrot_tile_n: tile_n as usize,
         })
+    }
+
+    pub(super) fn image_visits<T>(visits: usize, shorter: &[T]) -> usize {
+        if shorter.is_empty() { visits } else { 0 }
+    }
+    #[cfg(feature = "rocm")]
+    pub(super) fn with_visits(self, visits: usize) -> Self {
+        Self { visits, ..self }
+    }
+    #[cfg(not(feature = "rocm"))]
+    pub(super) fn with_visits(self, _: usize) -> Self {
+        self
     }
 
     #[cfg(test)]
@@ -809,6 +825,8 @@ impl FfnBlockProfile {
             peak_bf16_ops_s,
             peak_int8_ops_s,
             memory_bytes_per_second: info.memory_bytes_per_second,
+            #[cfg(feature = "rocm")]
+            visits: 0,
             sms: info.sms,
             convrot_tile_m: tile_m as usize,
             convrot_tile_n: tile_n as usize,

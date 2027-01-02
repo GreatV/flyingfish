@@ -279,7 +279,8 @@ impl ImageDit {
         let sizing = dense_sizing(dir, manifest, spec.layers, wide_residual)?;
         let owned = spec.layers * 2 * norm_elems + sizing.staging + sizing.transient;
         let supply = ReadKind::Bounce.calibrate(dir, manifest, blas.runtime())?;
-        let ffn_profile = FfnBlockProfile::from_manifest(spec, manifest, 0, &d.info)?;
+        let ffn_profile = FfnBlockProfile::from_manifest(spec, manifest, 0, &d.info)?
+            .with_visits(FfnBlockProfile::image_visits(visits, shorter));
         let mut lengths = BTreeMap::new();
         let mut capacity = ImageCapacity::default();
         let (plan, dit_workers, bound_ffn, placement_facts) = choose(

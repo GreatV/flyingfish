@@ -108,14 +108,13 @@ fn row_invariance_inputs(
     fp16: bool,
     output: usize,
     input: usize,
+    [rows_a, rows_b]: [usize; 2],
 ) -> (Vec<half::bf16>, Vec<half::bf16>, Vec<half::bf16>) {
     let block_nz = std::num::NonZeroUsize::new((input / 8).min(32));
     let exp_bias = if block_nz.is_some() { -8 } else { 0 };
     let mut w_host = row_invariance_half_scaled(0x9E37_79B9, output * input, fp16, exp_bias);
-    let mut xa_host =
-        row_invariance_half_scaled(0x85EB_CA6B, ROW_INVARIANCE_ROWS_A * input, fp16, exp_bias);
-    let mut xb_host =
-        row_invariance_half_scaled(0xC2B2_AE35, ROW_INVARIANCE_ROWS_B * input, fp16, exp_bias);
+    let mut xa_host = row_invariance_half_scaled(0x85EB_CA6B, rows_a * input, fp16, exp_bias);
+    let mut xb_host = row_invariance_half_scaled(0xC2B2_AE35, rows_b * input, fp16, exp_bias);
     if let Some(block_nz) = block_nz {
         let block = block_nz.get();
         let big = encode_probe_half(32.0, fp16);
@@ -129,10 +128,10 @@ fn row_invariance_inputs(
             ((input / 2) / block_nz) * block,
         ];
         for &anchor in &anchors {
-            for row in 0..ROW_INVARIANCE_ROWS_A {
+            for row in 0..rows_a {
                 xa_host[row * input + anchor..row * input + anchor + block].fill(big);
             }
-            for row in 0..ROW_INVARIANCE_ROWS_B {
+            for row in 0..rows_b {
                 xb_host[row * input + anchor..row * input + anchor + block].fill(big);
             }
         }
@@ -147,11 +146,13 @@ fn row_invariance_inputs(
             w_host[base + anchors[neg]..base + anchors[neg] + block].fill(neg_big);
         }
     }
-    let src =
-        ROW_INVARIANCE_OFF_A * input..(ROW_INVARIANCE_OFF_A + ROW_INVARIANCE_CHECK_ROWS) * input;
-    let dst =
-        ROW_INVARIANCE_OFF_B * input..(ROW_INVARIANCE_OFF_B + ROW_INVARIANCE_CHECK_ROWS) * input;
-    xb_host[dst].copy_from_slice(&xa_host[src]);
+    if rows_b > 0 {
+        let src = ROW_INVARIANCE_OFF_A * input
+            ..(ROW_INVARIANCE_OFF_A + ROW_INVARIANCE_CHECK_ROWS) * input;
+        let dst = ROW_INVARIANCE_OFF_B * input
+            ..(ROW_INVARIANCE_OFF_B + ROW_INVARIANCE_CHECK_ROWS) * input;
+        xb_host[dst].copy_from_slice(&xa_host[src]);
+    }
     (w_host, xa_host, xb_host)
 }
 
@@ -175,7 +176,8 @@ impl<Y: InvarianceElement> RowInvarianceProbe<Y> {
         output: usize,
         input: usize,
     ) -> anyhow::Result<Self> {
-        let (w_host, xa_host, xb_host) = row_invariance_inputs(fp16, output, input);
+        let rows = [ROW_INVARIANCE_ROWS_A, ROW_INVARIANCE_ROWS_B];
+        let (w_host, xa_host, xb_host) = row_invariance_inputs(fp16, output, input, rows);
         Ok(Self {
             weight: stream.clone_htod(&w_host)?,
             x_a: stream.clone_htod(&xa_host)?,
@@ -237,7 +239,8 @@ mod probe_tests {
         for fp16 in [false, true] {
             for input in [8usize, 16, 64, 128, 1024] {
                 let output = 6usize;
-                let (w, xa, xb) = row_invariance_inputs(fp16, output, input);
+                let rows = [ROW_INVARIANCE_ROWS_A, ROW_INVARIANCE_ROWS_B];
+                let (w, xa, xb) = row_invariance_inputs(fp16, output, input, rows);
                 assert!(half::bf16::all_finite(&w, fp16));
                 assert!(half::bf16::all_finite(&xa, fp16));
                 assert_eq!(

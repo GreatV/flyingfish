@@ -766,10 +766,30 @@ fn base_ffn_row_family_invariance_gpu() -> Result<()> {
                 input,
             };
             blas.prepare_row_family(shape)?;
+            if !lower_wave {
+                blas.qualify_row_family_gemm_ex(shape, 10_000, (59.392e12, 256e9), None)?;
+            }
             ids.insert(blas.row_family_identity(shape)?);
         }
-        ensure!(ids.len() == 1, "multiple row-family identities: {ids:?}");
-        let identity = ids.into_iter().next().context("missing identity")?;
+        let identity = if !lower_wave && s.context().architecture() == "gfx1151" {
+            for (rows, want) in [
+                (&[1usize, 3, 17, 311, 2048][..], "gemm_bf16_row_invariant"),
+                (&[ROWS_A, 4103, 7189][..], "hipblasGemmEx"),
+            ] {
+                for &r in rows {
+                    let got = blas.row_family_identity(LinearShape {
+                        rows: r,
+                        output,
+                        input,
+                    })?;
+                    ensure!(got == want, "gfx1151 FF_IN rows={r}: got={got} want={want}");
+                }
+            }
+            "gemm_bf16_row_invariant+hipblasGemmEx".to_owned()
+        } else {
+            ensure!(ids.len() == 1, "multiple row-family identities: {ids:?}");
+            ids.into_iter().next().context("missing identity")?
+        };
 
         let w_host = crate::backend::gpu::ops::blas::row_invariance_half(
             0x1357_9BDFu32.wrapping_add(idx as u32 * 17),
@@ -1013,7 +1033,7 @@ fn base_ffn_row_family_invariance_gpu() -> Result<()> {
                 );
             }
         }
-        if identity == "gemm_bf16_row_invariant" {
+        if !identity.starts_with("hipblaslt:") {
             ensure!(
                 lt_rank0_diffs > 0,
                 "HIP base row family ({output}, {input}) expected staggered hipBLASLt rank0 diffs"
@@ -1333,12 +1353,13 @@ fn check_wmma_bias_and_beta_cpu(
             let (yp, _gy) = y_dev.device_ptr_mut(s);
             let (bp, _gb) = b_dev.device_ptr(s);
             let bias_ptr = if bias_mode == 0 { 0 } else { bp };
+            let sh = LinearShape {
+                rows,
+                output,
+                input,
+            };
             blas.launch_row_invariant_wmma(
-                LinearShape {
-                    rows,
-                    output,
-                    input,
-                },
+                [sh, sh],
                 [wp, xp, yp],
                 [alpha, beta],
                 bias_ptr,
@@ -1860,4 +1881,190 @@ fn pad_biased_input_requires_wmma_row_family() {
         1024,
         Some(RowFamily::Wmma)
     ));
+}
+
+#[test]
+fn row_family_gemm_ex_rules_and_cost() -> Result<()> {
+    assert!(row_family_gemm_ex_eligible("gfx1151", false));
+    assert!(
+        !row_family_gemm_ex_eligible("gfx1100", false)
+            && !row_family_gemm_ex_eligible("gfx1151", true)
+    );
+    for (ex, pad, a, b, want) in [
+        (true, false, 1.0, 0.0, true),
+        (false, false, 1.0, 0.0, false),
+        (true, true, 1.0, 0.0, false),
+        (true, false, 0.5, 0.0, false),
+        (true, false, 1.0, 1.0, false),
+    ] {
+        assert_eq!(row_family_gemm_ex_dispatch(ex, pad, a, b), want);
+    }
+    let (rates, out, inp) = ((59.392e12, 256e9), 28_672usize, 5_376usize);
+    let sh = |rows: usize| LinearShape {
+        rows,
+        output: out,
+        input: inp,
+    };
+    for (rows, n, want) in [
+        (39_747usize, 400usize, true),
+        (1_020, 400, false),
+        (515, 2, false),
+        (4_103, 336, false),
+        (4_103, 672, true),
+        (7_189, 672, true),
+    ] {
+        let w = (out.div_ceil(64) * rows.div_ceil(64)) as f64 / 20.0;
+        assert_eq!(
+            Blas::row_family_gemm_ex_worth(sh(rows), n, wave_multiplier(w)?, rates),
+            want
+        );
+    }
+    assert!(!Blas::row_family_gemm_ex_worth(
+        sh(39_747),
+        400,
+        1.0,
+        (0.0, 256e9)
+    ));
+    Ok(())
+}
+
+#[test]
+#[ignore = "authorized HIP window; FF_IN GemmEx live qualification, 39747 full-matrix check & controls"]
+fn ffin_gemm_ex_qualification_gpu() -> Result<()> {
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = crate::backend::gpu::Device::new(0)?;
+    let s = &device.stream;
+    if s.context().architecture() != "gfx1151" {
+        return Ok(());
+    }
+    let (blas, rates) = (Blas::new(s.clone())?, (59.392e12, 256e9));
+    let ffin = |rows| LinearShape {
+        rows,
+        output: 28_672,
+        input: 5_376,
+    };
+    let ffout = LinearShape {
+        rows: 39_747,
+        output: 5_376,
+        input: 14_336,
+    };
+    let mat = |b: &CudaSlice<bf16>, r, c| view(b, s, 0, [r as u32, c as u32], [c as u64, 1]);
+    blas.bind_base_ffn_family(ffin(1024), false)?;
+    blas.bind_base_ffn_family(ffout, true)?;
+
+    for (rows, n) in [(515, 2), (1020, 400), (4103, 336), (7189, 336)] {
+        blas.prepare_row_family(ffin(rows))?;
+        ensure!(blas.row_family_identity(ffin(rows))? == "gemm_bf16_row_invariant");
+        ensure!(!blas.qualify_row_family_gemm_ex(ffin(rows), n, rates, None)?);
+    }
+    let sh39 = ffin(39_747);
+    blas.prepare_row_family(sh39)?;
+    blas.prepare_row_family(ffout)?;
+    ensure!(!blas.qualify_row_family_gemm_ex(ffout, 10_000, rates, None)?);
+    ensure!(blas.row_family_gemm_ex.borrow().is_empty());
+    ensure!(!blas.pad_ffn_input(28_672, 5_376) && blas.pad_ffn_input(5_376, 14_336));
+
+    for (rows, want) in [(2048, "gemm_bf16_row_invariant"), (1008, "hipblasGemmEx")] {
+        blas.prepare_row_family(ffin(rows))?;
+        let t0 = std::time::Instant::now();
+        blas.qualify_row_family_gemm_ex(ffin(rows), 100_000, rates, None)?;
+        let got = blas.row_family_identity(ffin(rows))?;
+        println!(
+            "FFIN_QUAL rows={rows} selected={got} wall_ms={:.2}",
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        ensure!(got == want);
+    }
+
+    let w39 = s.alloc_zeros::<bf16>(sh39.output * sh39.input)?;
+    let x39 = s.alloc_zeros::<bf16>(sh39.rows * sh39.input)?;
+    let y_ref = s.alloc_zeros::<bf16>(sh39.rows * sh39.output)?;
+    let mut y_got = s.alloc_zeros::<bf16>(sh39.rows * sh39.output)?;
+    let sc = [
+        (w39.device_ptr(s).0, w39.len() * 2),
+        (x39.device_ptr(s).0, x39.len() * 2),
+        (y_got.device_ptr(s).0, y_got.len() * 2),
+    ];
+    ensure!(
+        blas.qualify_row_family_gemm_ex(sh39, 400, rates, Some([sc[0], sc[0], sc[2]]))
+            .is_err()
+    );
+    let t0 = std::time::Instant::now();
+    ensure!(blas.qualify_row_family_gemm_ex(sh39, 400, rates, Some(sc))?);
+    println!(
+        "FFIN_QUAL rows=39747 selected={} wall_ms={:.2} borrowed=true",
+        blas.row_family_identity(sh39)?,
+        t0.elapsed().as_secs_f64() * 1e3
+    );
+
+    let (ev0, ev1) = (s.context().new_event(None)?, s.context().new_event(None)?);
+    let ptrs39 = [
+        w39.device_ptr(s).0,
+        x39.device_ptr(s).0,
+        y_ref.device_ptr(s).0,
+    ];
+    let wmma_ms = |r: usize| -> Result<f64> {
+        ev0.record(s)?;
+        blas.launch_row_invariant_wmma([sh39, ffin(r)], ptrs39, [1.0, 0.0], 0, 0, None)?;
+        ev1.record(s)?;
+        ev1.synchronize()?;
+        Ok(f64::from(ev0.elapsed_ms(&ev1)?))
+    };
+    let (ref2048_ms, full_ms) = (wmma_ms(2048)?, wmma_ms(39_747)?);
+    let est_ms = ref2048_ms * (39_747.0 / 2048.0) * 0.98;
+    println!(
+        "FFIN_EXTRAP_CHECK ref2048={ref2048_ms:.3} est={est_ms:.3} full={full_ms:.3} ratio={:.4}",
+        est_ms / full_ms
+    );
+    ensure!(est_ms < full_ms);
+
+    let as_ex = blas.fixed_plan_cost(sh39, false, true)?;
+    blas.row_family_gemm_ex.borrow_mut().insert(sh39, false);
+    ensure!(
+        as_ex == blas.fixed_plan_cost(sh39, false, true)? && blas.fixed_workspace(sh39, true)? == 0
+    );
+    blas.row_family_gemm_ex.borrow_mut().insert(sh39, true);
+    let receipt = blas.bound_plan_receipt()?;
+    let entries = receipt["lt"].as_array().context("receipt lt")?;
+    for (rows, want) in [(2048, "gemm_bf16_row_invariant"), (39_747, "hipblasGemmEx")] {
+        let e = entries
+            .iter()
+            .find(|e| e["rows"] == rows && e["output"] == 28_672 && e["row_family"] == true)
+            .context("receipt row")?;
+        ensure!(e["solution"] == want && e["kernel"] == want);
+    }
+    let alt = Blas::empty_projections(blas.workspace_bytes());
+    blas.exchange_projections(&alt);
+    blas.bind_base_ffn_family(ffin(1024), false)?;
+    blas.prepare_row_family(sh39)?;
+    ensure!(blas.row_family_identity(sh39)? == "hipblasGemmEx");
+    blas.exchange_projections(&alt);
+
+    let (wt39, xt39, yp) = (
+        mat(&w39, 28_672, 5_376)?,
+        mat(&x39, 39_747, 5_376)?,
+        y_got.device_ptr(s).0,
+    );
+    let mut yt39 = TensorMut(mat(&y_got, 39_747, 28_672)?);
+    blas.linear_row_family(wt39, xt39, &mut yt39, 1.0, 0.0)?;
+    let [d, nf, nz] = blas.compare_row_repeat_bf16(yp, &y_ref, [39_747, 28_672, 39_747])?;
+    ensure!(d == 0 && nf == 0 && nz > 0);
+    let mut yt1 = TensorMut(mat(&y_got, 1008, 28_672)?);
+    for (a, b) in [(1.0f32, 1.0f32), (0.5f32, 0.0f32)] {
+        blas.linear_row_family(wt39, mat(&x39, 1008, 5_376)?, &mut yt1, a, b)?;
+        ensure!(blas.compare_row_repeat_bf16(yp, &y_ref, [1008, 28_672, 64])?[0] > 0);
+    }
+    blas.linear_row_family(wt39, xt39, &mut yt39, 1.0, 0.0)?;
+    let idx = 128usize * 28_672 + 137;
+    let orig = s.clone_dtoh(&y_got.slice(idx..idx + 1))?[0];
+    for (bits, col) in [(orig.to_bits() ^ 1, 0usize), (0x7f80, 1)] {
+        s.memcpy_htod(&[bf16::from_bits(bits)], &mut y_got.slice_mut(idx..idx + 1))?;
+        ensure!(blas.compare_row_repeat_bf16(yp, &y_ref, [39_747, 28_672, 64])?[col] == 1);
+    }
+    for _ in 0..2 {
+        blas.linear_row_family(wt39, xt39, &mut yt39, 1.0, 0.0)?;
+    }
+    s.synchronize()?;
+    println!("FFIN_GEMM_EX_QUAL PASS");
+    Ok(())
 }

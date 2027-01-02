@@ -940,6 +940,30 @@ impl BlockWork {
         );
         self.fixed_lora = true;
         self.prepare::<LORA>(blas, spec)?;
+        #[cfg(feature = "rocm")]
+        if profile.dense_in_blocks > 0 && profile.visits > 0 {
+            // Setup-only: BlockWork scratch (gated, normed, hidden) has no live state before run_block.
+            let s = [
+                (self.gated.ptr, self.gated.span_bytes as usize),
+                (pointer(&self.normed, blas.stream()), self.normed.len() * 2),
+                (self.hidden.ptr, self.hidden.span_bytes as usize),
+            ];
+            let rates = (profile.peak_bf16_ops_s, profile.memory_bytes_per_second);
+            let n = profile.visits * profile.dense_in_blocks;
+            for (rows, c) in [
+                (self.chunk, self.rows / self.chunk),
+                (self.rows % self.chunk, 1),
+            ] {
+                if rows > 0 && c > 0 {
+                    let sh = crate::backend::setup::LinearShape {
+                        rows,
+                        output: 2 * spec.ffn,
+                        input: spec.hidden,
+                    };
+                    blas.qualify_row_family_gemm_ex(sh, n * c, rates, Some(s))?;
+                }
+            }
+        }
         let per_m_lower_wave = !blas.bf16_row_family();
         if per_m_lower_wave && profile.has_dense_ffn() {
             for rows in [self.chunk, self.rows % self.chunk]
