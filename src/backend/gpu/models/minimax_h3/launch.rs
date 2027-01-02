@@ -2274,6 +2274,13 @@ pub(super) fn ffn_forward<const SHIFT_INPUT: bool, const LORA: bool>(
         }
         w.apply_projection(c, index, x, y, scratch)
     };
+    let swiglu = &c.kernels.swiglu;
+    #[cfg(feature = "rocm")]
+    let swiglu = if work.gated.stride[0] == f as u64 {
+        swiglu
+    } else {
+        &c.kernels.swiglu_padded
+    };
     for start in (0..rows).step_by(chunk) {
         let n = chunk.min(rows - start);
         let input_start = start;
@@ -2339,13 +2346,6 @@ pub(super) fn ffn_forward<const SHIFT_INPUT: bool, const LORA: bool>(
         if !LORA || work.fused_updates.is_none() {
             c.kernels
                 .prepare_fp16_store(s, &c.kernels.act_module, "act")?;
-            let swiglu = &c.kernels.swiglu;
-            #[cfg(feature = "rocm")]
-            let swiglu = if work.gated.stride[0] == f as u64 {
-                swiglu
-            } else {
-                &c.kernels.swiglu_padded
-            };
             unsafe {
                 s.launch_builder(swiglu)
                     .arg(&hidden)

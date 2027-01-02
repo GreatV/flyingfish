@@ -323,6 +323,30 @@ fn image_ffn_uses_single_budget_reserve_without_double_subtraction() -> Result<(
     assert_eq!(padded.allocation, bytes);
     assert!(FfnPlan::select(&[padded], bytes - 1).is_err());
     assert_eq!(FfnPlan::select(&[padded], bytes)?.allocation, bytes);
+    let video_rows = 39_747usize;
+    let video_half = FfnPlan {
+        chunk: video_rows,
+        storage: FfnStorage::HalfAlias,
+        allocation: FfnPlan::gated_allocation(video_rows, 14_336)?,
+        ..choices[0]
+    };
+    let video_padded = FfnPlan {
+        storage: FfnStorage::PaddedHalfAlias,
+        allocation: FfnPlan::gated_allocation(
+            video_rows,
+            FfnStorage::PaddedHalfAlias.gated_pitch(14_336),
+        )?,
+        ..video_half
+    };
+    assert_eq!(
+        video_padded.retained_bytes(14_336)? - video_half.retained_bytes(14_336)?,
+        video_rows * 256
+    );
+    assert!(FfnPlan::select(&[video_padded], video_padded.allocation - 1).is_err());
+    assert_eq!(
+        FfnPlan::select(&[video_padded], video_padded.allocation)?.storage,
+        FfnStorage::PaddedHalfAlias
+    );
     let total = 25_252_724_736usize;
     let reserve = crate::generate::prefill::device_reserve(total);
     let fixed_and_pending = 12_000_000_000usize;

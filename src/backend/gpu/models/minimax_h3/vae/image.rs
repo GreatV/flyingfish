@@ -216,7 +216,14 @@ impl ImageDecoder {
             tiles.width / spec.spatial_ratio,
         );
         let work = ImageWork {
-            core: TileWork::with_output(s, spec, tile, (batch, tiles.count()), (2, 0))?,
+            core: TileWork::with_output(
+                s,
+                spec,
+                tile,
+                (batch, tiles.count()),
+                (2, 0),
+                super::TilePad::NONE,
+            )?,
             grid: s.clone_htod(&grid)?,
             raw: unsafe { s.alloc(raw)? },
             planar: unsafe { s.alloc(pixels)? },

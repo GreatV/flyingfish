@@ -1700,7 +1700,6 @@ impl Blas {
         &self,
         canonical_rows: usize,
         [output, input]: [usize; 2],
-        lt_bias: Option<u64>,
         mode: Option<LinearBiasMode>,
     ) -> Result<RowFamily> {
         let key = (canonical_rows, output, input, mode);
@@ -1712,8 +1711,9 @@ impl Blas {
             output,
             input,
         };
+        let has_bias = mode == Some(LinearBiasMode::BeforeOutputRound);
         let output_f32 = mode == Some(LinearBiasMode::AfterOutputRound);
-        let family = self.qualify_row_family(shape, lt_bias, output_f32, false, &[0.0])?;
+        let family = self.qualify_row_family(shape, has_bias, output_f32, false, &[0.0])?;
         self.invariant_families.borrow_mut().insert(key, family);
         Ok(family)
     }
@@ -1738,7 +1738,6 @@ impl Blas {
         let family = self.qualify_invariant_family(
             canonical_rows,
             [shape.output, shape.input],
-            lt_bias,
             bias.is_some().then_some(mode),
         )?;
         match family {
@@ -1860,7 +1859,31 @@ impl Blas {
         use crate::backend::gpu::ops::linear;
         weight.validate()?;
         bias.validate()?;
-        linear::validate_call(weight.shape, input, &output.0)?;
+        let shape = LinearShape {
+            rows: input.shape[0] as usize,
+            output: weight.shape[0] as usize,
+            input: weight.shape[1] as usize,
+        };
+        let x_pitch = input.stride[0];
+        let padded = x_pitch != shape.input as u64;
+        if padded {
+            input.validate()?;
+            output.0.validate()?;
+            ensure!(
+                weight.shape[0] > 0
+                    && weight.shape[1] > 0
+                    && weight.shape.iter().all(|&v| v <= i32::MAX as u32)
+                    && input.shape[1] == weight.shape[1]
+                    && output.0.shape == [input.shape[0], weight.shape[0]]
+                    && input.stride[1] == 1
+                    && x_pitch == shape.input as u64 + 128
+                    && output.0.stride == [u64::from(weight.shape[0]), 1],
+                "pitched biased linear activation layout mismatch"
+            );
+            linear::disjoint(&input, &output.0)?;
+        } else {
+            linear::validate_call(weight.shape, input, &output.0)?;
+        }
         ensure!(
             weight.stride == [u64::from(weight.shape[1]), 1]
                 && bias.shape == [weight.shape[0]]
@@ -1869,16 +1892,17 @@ impl Blas {
         );
         linear::disjoint(&weight, &output.0)?;
         linear::disjoint(&bias, &output.0)?;
-        let shape = LinearShape {
-            rows: input.shape[0] as usize,
-            output: weight.shape[0] as usize,
-            input: weight.shape[1] as usize,
-        };
         let plans = self.plans.borrow();
         let plan = plans
             .get(&(shape, Some(bias.ptr), mode))
             .context("HIP biased linear shape/binding/rounding not prepared")?;
         if plan.row_invariant {
+            if padded {
+                ensure!(
+                    plan.choice.algorithm.is_none() && self.row_invariant_pitched.is_some(),
+                    "pitched biased linear requires row-invariant WMMA"
+                );
+            }
             let bias_mode = match mode {
                 LinearBiasMode::BeforeOutputRound => 1,
                 LinearBiasMode::AfterOutputRound => 2,
@@ -1889,9 +1913,10 @@ impl Blas {
                 [1.0, 0.0],
                 bias.ptr,
                 bias_mode,
-                None,
+                padded.then_some([shape.input as i32, x_pitch as i32]),
             );
         }
+        ensure!(!padded, "pitched biased linear requires row-invariant plan");
         if mode == LinearBiasMode::AfterOutputRound {
             let mut buffer = self
                 .rounded_output
@@ -2464,16 +2489,14 @@ impl Blas {
     fn qualify_row_family(
         &self,
         shape: LinearShape,
-        lt_bias: Option<u64>,
+        has_bias: bool,
         output_f32: bool,
         lower_wave: bool,
         check_betas: &[f32],
     ) -> Result<RowFamily> {
         use super::{ROW_INVARIANCE_ROWS_A, ROW_INVARIANCE_ROWS_B, RowInvarianceProbe};
 
-        let candidates = self.lt_heuristics(shape, 0, lt_bias, output_f32)?;
-        let probe_bias = lt_bias
-            .is_some()
+        let probe_bias = has_bias
             .then(|| self.stream.alloc_zeros::<bf16>(shape.output))
             .transpose()?;
         let (probe_bias_ptr, _probe_bias_guard) = match probe_bias.as_ref() {
@@ -2483,6 +2506,7 @@ impl Blas {
             }
             None => (None, None),
         };
+        let candidates = self.lt_heuristics(shape, 0, probe_bias_ptr, output_f32)?;
         let want = if lower_wave { 2 } else { 1 };
         let mut static_survivors = 0usize;
         let mut probe_bf16: Option<RowInvarianceProbe<bf16>> = None;
@@ -2739,6 +2763,64 @@ impl Blas {
             && matches!(families.get(&(output, input)), Some(RowFamily::Wmma))
     }
 
+    fn pad_biased_eligible(has_pitched: bool, input: usize, family: Option<RowFamily>) -> bool {
+        has_pitched
+            && (input * size_of::<bf16>()).is_multiple_of(4096)
+            && matches!(family, Some(RowFamily::Wmma))
+    }
+
+    pub(crate) fn bind_biased_invariant_family(
+        &self,
+        canonical_rows: usize,
+        output: usize,
+        input: usize,
+        mode: LinearBiasMode,
+    ) -> Result<()> {
+        self.stream
+            .require_eager("invariant linear family binding")?;
+        self.stream.context().bind_to_thread()?;
+        checked_dims(canonical_rows, output, input)?;
+        let _ = self.qualify_invariant_family(canonical_rows, [output, input], Some(mode))?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_invariant_library_for_test(
+        &self,
+        canonical_rows: usize,
+        output: usize,
+        input: usize,
+        mode: LinearBiasMode,
+    ) {
+        self.invariant_families.borrow_mut().insert(
+            (canonical_rows, output, input, Some(mode)),
+            RowFamily::Library {
+                algorithm: Algorithm::default(),
+                index: 0,
+            },
+        );
+    }
+
+    pub(crate) fn pad_biased_input(
+        &self,
+        canonical_rows: usize,
+        output: usize,
+        input: usize,
+    ) -> bool {
+        let families = self.invariant_families.borrow();
+        let key = (
+            canonical_rows,
+            output,
+            input,
+            Some(LinearBiasMode::BeforeOutputRound),
+        );
+        Self::pad_biased_eligible(
+            self.row_invariant_pitched.is_some(),
+            input,
+            families.get(&key).copied(),
+        )
+    }
+
     pub(crate) fn bf16_row_family(&self) -> bool {
         true
     }
@@ -2749,7 +2831,7 @@ impl Blas {
         if self.row_families.borrow().contains_key(&key) {
             return Ok(());
         }
-        let family = self.qualify_row_family(shape, None, false, lower_wave, &[0.0, 1.0])?;
+        let family = self.qualify_row_family(shape, false, false, lower_wave, &[0.0, 1.0])?;
         self.row_families.borrow_mut().insert(key, family);
         Ok(())
     }
@@ -2761,7 +2843,7 @@ impl Blas {
             !self.row_families.borrow().contains_key(&key),
             "row family already bound {key:?}"
         );
-        let family = self.qualify_row_family(shape, None, false, false, &[0.0, 1.0])?;
+        let family = self.qualify_row_family(shape, false, false, false, &[0.0, 1.0])?;
         self.row_families.borrow_mut().insert(key, family);
         Ok(())
     }

@@ -804,6 +804,17 @@ fn base_ffn_row_family_invariance_gpu() -> Result<()> {
         )?;
         if lower_wave && s.context().architecture() == "gfx1151" {
             check_pitched_ffn(&blas, w_t)?;
+            let ffo_shape = LinearShape {
+                rows: 4103,
+                output: 128,
+                input,
+            };
+            blas.bind_row_family(ffo_shape)?;
+            blas.prepare_row_family(ffo_shape)?;
+            let ffo_host = super::super::row_invariance_half(0x1357_9BDF, 128 * input, false);
+            let ffo_dev = s.clone_htod(&ffo_host)?;
+            let ffo_t = view(&ffo_dev, s, 0, [128, input as u32], [input as u64, 1])?;
+            check_pitched_ffn(&blas, ffo_t)?;
         }
         let xa_t = view(
             &xa_dev,
@@ -1822,4 +1833,31 @@ fn positive_compute_units_rejects_zero_and_negative() -> Result<()> {
     assert!(positive_compute_units(0).is_err());
     assert!(positive_compute_units(-1).is_err());
     Ok(())
+}
+
+#[test]
+fn pad_biased_input_requires_wmma_row_family() {
+    let library = RowFamily::Library {
+        algorithm: Algorithm::default(),
+        index: 0,
+    };
+    for input in [2048, 8192] {
+        assert!(!Blas::pad_biased_eligible(true, input, Some(library)));
+        assert!(!Blas::pad_biased_eligible(true, input, None));
+        assert!(!Blas::pad_biased_eligible(
+            false,
+            input,
+            Some(RowFamily::Wmma)
+        ));
+        assert!(Blas::pad_biased_eligible(
+            true,
+            input,
+            Some(RowFamily::Wmma)
+        ));
+    }
+    assert!(!Blas::pad_biased_eligible(
+        true,
+        1024,
+        Some(RowFamily::Wmma)
+    ));
 }

@@ -2085,17 +2085,106 @@ fn video_placement_sizes_decoder_groups_from_remaining_memory() -> Result<()> {
     assert_eq!(select(one)?, (1, one));
     assert!(select(one - 1).is_err());
     let page = 2 << 20;
-    let full = TileWork::charged_bytes(&vae, decoder.tile, slots, slots, page, decoder.rgb_bytes)?;
+    let none = super::super::vae::TilePad::NONE;
+    let full = TileWork::charged_bytes(
+        &vae,
+        decoder.tile,
+        slots,
+        slots,
+        page,
+        decoder.rgb_bytes,
+        none,
+    )?;
     assert_eq!(
         full,
-        TileWork::charged_bytes(&vae, decoder.tile, slots, slots, page, 0)?
+        TileWork::charged_bytes(&vae, decoder.tile, slots, slots, page, 0, none)?
     );
     let ffn_bytes =
         4 * (decoder.tile.0 * decoder.tile.1 * decoder.tile.2 + vae.registers + 1) * vae.ffn;
     let odd_rgb = decoder.rgb_bytes + 1;
     assert_eq!(
-        TileWork::charged_bytes(&vae, decoder.tile, 1, slots, 1, odd_rgb)? - one,
+        TileWork::charged_bytes(&vae, decoder.tile, 1, slots, 1, odd_rgb, none)? - one,
         2 * odd_rgb.div_ceil(2) - ffn_bytes
+    );
+    let tokens = decoder.tile.0 * decoder.tile.1 * decoder.tile.2 + vae.registers + 1;
+    let pad_both = super::super::vae::TilePad {
+        ffn_down: true,
+        norm_2d: true,
+    };
+    let pad_norm = super::super::vae::TilePad {
+        ffn_down: false,
+        norm_2d: true,
+    };
+    let base_exact =
+        TileWork::charged_bytes(&vae, decoder.tile, slots, slots, 1, decoder.rgb_bytes, none)?;
+    let norm_exact = TileWork::charged_bytes(
+        &vae,
+        decoder.tile,
+        slots,
+        slots,
+        1,
+        decoder.rgb_bytes,
+        pad_norm,
+    )?;
+    let both_exact = TileWork::charged_bytes(
+        &vae,
+        decoder.tile,
+        slots,
+        slots,
+        1,
+        decoder.rgb_bytes,
+        pad_both,
+    )?;
+    assert_eq!(norm_exact, base_exact);
+    assert_eq!(both_exact - base_exact, slots * tokens * 256);
+    let both_paged = TileWork::charged_bytes(
+        &vae,
+        decoder.tile,
+        slots,
+        slots,
+        page,
+        decoder.rgb_bytes,
+        pad_both,
+    )?;
+    assert_eq!(
+        super::super::vae::TilePad::derive(
+            &vae,
+            decoder.tile,
+            (slots, slots, page, decoder.rgb_bytes),
+            both_paged,
+            (true, true),
+        )?,
+        (pad_both, "padded")
+    );
+    assert_eq!(
+        super::super::vae::TilePad::derive(
+            &vae,
+            decoder.tile,
+            (slots, slots, page, decoder.rgb_bytes),
+            both_paged - 1,
+            (true, true),
+        )?,
+        (pad_norm, "budget_insufficient")
+    );
+    assert_eq!(
+        super::super::vae::TilePad::derive(
+            &vae,
+            decoder.tile,
+            (slots, slots, page, decoder.rgb_bytes),
+            both_paged,
+            (true, false),
+        )?,
+        (pad_norm, "padded")
+    );
+    assert_eq!(
+        super::super::vae::TilePad::derive(
+            &vae,
+            decoder.tile,
+            (slots, slots, page, decoder.rgb_bytes),
+            both_paged,
+            (false, false),
+        )?,
+        (super::super::vae::TilePad::NONE, "ineligible")
     );
     let visit = DecoderVisitCost {
         weight_bytes: 1 << 30,
@@ -2147,6 +2236,136 @@ fn video_placement_sizes_decoder_groups_from_remaining_memory() -> Result<()> {
     assert!(price(27)? < price(28)?);
     assert!(price(batch as u64)? <= price(27)?);
     assert_eq!(select_priced(full + (1 << 30))?.0, 28);
+    // Unified-pool work_room must deduct supply staging, pinned overhead, and decoder preload ring.
+    let preload_ring = 32 << 20;
+    let pooled_stages = [
+        crate::generate::prefill::DenseStage {
+            device: &[64 << 20; 8],
+            source: &[64 << 20; 8],
+            visits: 1,
+            load_scratch: 16 << 20,
+            ..small
+        },
+        crate::generate::prefill::DenseStage {
+            device: &[64 << 20; 4],
+            source: &[64 << 20; 4],
+            visits: 4,
+            load_scratch: 16 << 20,
+            ..small
+        },
+        crate::generate::prefill::DenseStage {
+            device: &[64 << 20; 2],
+            source: &[64 << 20; 2],
+            visits: 2,
+            load_scratch: 16 << 20,
+            resident_preload_bytes: preload_ring,
+            ..small
+        },
+    ];
+    let pooled_limit = 768 << 20;
+    let mut pooled_priced = crate::generate::prefill::try_price_dense_stages(
+        false,
+        pooled_stages,
+        (pooled_limit, pooled_limit, page),
+        (10e9, 1e9),
+        0.0001,
+        [2, 2, 2],
+        true,
+    )?
+    .context("unified-pool resident placement")?;
+    let pooled_dev: usize = pooled_priced.device_bytes.iter().sum();
+    let (pooled_host, pooled_pinned, _) = super::priced_host_bytes(&pooled_stages, &pooled_priced)?;
+    let pooled_meta = crate::generate::prefill::pinned_host_overhead(pooled_pinned);
+    assert!(
+        pooled_host > 0
+            && pooled_priced.keeps_preload_ring
+            && pooled_priced.plans[2].resident_bytes > 0,
+        "pooled_host={pooled_host} ring={} dec_res={}",
+        pooled_priced.keeps_preload_ring,
+        pooled_priced.plans[2].resident_bytes
+    );
+    let supply_map = 8 << 20;
+    let stage_and_work = supply_map + pooled_dev + pooled_host + pooled_meta + preload_ring + full;
+    let (unified_room, _, _, _) = resident_work_room(
+        (both_paged, stage_and_work, supply_map),
+        &pooled_stages,
+        &pooled_priced,
+        true,
+    )?;
+    assert_eq!(unified_room, full);
+    assert_eq!(
+        super::super::vae::TilePad::derive(
+            &vae,
+            decoder.tile,
+            (slots, slots, page, decoder.rgb_bytes),
+            unified_room,
+            (true, true),
+        )?,
+        (pad_norm, "budget_insufficient")
+    );
+    let (discrete_room, _, _, _) = resident_work_room(
+        (both_paged, stage_and_work, supply_map),
+        &pooled_stages,
+        &pooled_priced,
+        false,
+    )?;
+    assert_eq!(discrete_room, both_paged);
+    assert_eq!(
+        super::super::vae::TilePad::derive(
+            &vae,
+            decoder.tile,
+            (slots, slots, page, decoder.rgb_bytes),
+            discrete_room,
+            (true, true),
+        )?,
+        (pad_both, "padded")
+    );
+    // Supply alone (keeps_preload_ring=false) and preload alone (no disk supply) each bound work_room.
+    pooled_priced.keeps_preload_ring = false;
+    let (supply_only_room, _, _, _) = resident_work_room(
+        (
+            both_paged,
+            supply_map + pooled_dev + pooled_host + pooled_meta + full,
+            supply_map,
+        ),
+        &pooled_stages,
+        &pooled_priced,
+        true,
+    )?;
+    assert_eq!(supply_only_room, full);
+    let all_resident_stages = [
+        small,
+        small,
+        crate::generate::prefill::DenseStage {
+            resident_preload_bytes: preload_ring,
+            ..small
+        },
+    ];
+    let all_res_priced = crate::generate::prefill::try_price_dense_stages(
+        false,
+        all_resident_stages,
+        (256 << 20, 256 << 20, page),
+        (10e9, 1e9),
+        0.0001,
+        [2, 2, 2],
+        true,
+    )?
+    .context("all-resident unified placement")?;
+    let all_res_dev: usize = all_res_priced.device_bytes.iter().sum();
+    let (all_res_host, _, _) = super::priced_host_bytes(&all_resident_stages, &all_res_priced)?;
+    assert_eq!(all_res_host, 0);
+    assert!(all_res_priced.keeps_preload_ring && all_res_priced.plans[2].resident_bytes > 0);
+    let (preload_only_room, _, _, _) = resident_work_room(
+        (
+            both_paged,
+            supply_map + all_res_dev + preload_ring + full,
+            supply_map,
+        ),
+        &all_resident_stages,
+        &all_res_priced,
+        true,
+    )?;
+    assert_eq!(preload_only_room, full);
     let total = 25_252_724_736;
     let budget = crate::generate::prefill::DensePlacement::device_budget;
     let minimum = total / 16 + work + decoder.transient;

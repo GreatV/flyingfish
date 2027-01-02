@@ -19,8 +19,8 @@ use super::{
     platform::{self, Fp16StoreBatch, ImageWide, charge_low_precision_attention, open_blas},
     storage::{
         AdalnTable, BlockWeights, BoundFfn, FF_IN, FF_OUT, FFN_CHUNK_ROWS, FfnBlockProfile,
-        FfnPlan, GgufFp16Check, LINEAR_ROLES, MatrixLayout, OUT, Source, matrix, matrix_layout,
-        vector,
+        FfnPlan, FfnStorage, GgufFp16Check, LINEAR_ROLES, MatrixLayout, OUT, Source, matrix,
+        matrix_layout, vector,
     },
 };
 #[cfg(feature = "cuda")]
@@ -209,15 +209,33 @@ fn bind_video_ffn(
         }
     }
     let ffn_budget = budget.device_available_after("video_ffn", pending)?;
-    let (choices, chosen) = if hyperflow {
-        let choices = work.ffn_choices::<false>(blas, spec, profile, ffn_budget)?;
-        let chosen = FfnPlan::select(&choices, ffn_budget)?;
-        (choices, chosen)
+    let mut choices = if hyperflow {
+        work.ffn_choices::<false>(blas, spec, profile, ffn_budget)?
     } else {
-        let choices = work.ffn_choices::<true>(blas, spec, profile, ffn_budget)?;
-        let chosen = FfnPlan::select(&choices, ffn_budget)?;
-        (choices, chosen)
+        work.ffn_choices::<true>(blas, spec, profile, ffn_budget)?
     };
+    let pad_reason = if !blas.pad_ffn_input(spec.hidden, spec.ffn)
+        || (!hyperflow && !blas.pad_ffn_input(r, spec.ffn))
+    {
+        "ineligible"
+    } else if let Some(p) = choices
+        .iter_mut()
+        .filter(|p| p.storage == FfnStorage::HalfAlias)
+        .max_by_key(|p| p.chunk)
+    {
+        let alloc =
+            FfnPlan::gated_allocation(p.chunk, FfnStorage::PaddedHalfAlias.gated_pitch(spec.ffn))?;
+        if alloc <= ffn_budget {
+            p.storage = FfnStorage::PaddedHalfAlias;
+            p.allocation = alloc;
+            "padded"
+        } else {
+            "budget_insufficient"
+        }
+    } else {
+        "ineligible"
+    };
+    let chosen = FfnPlan::select(&choices, ffn_budget)?;
     let previous = *choices
         .iter()
         .find(|p| p.chunk == work.chunk)
@@ -306,6 +324,8 @@ fn bind_video_ffn(
                 "q_raw_ptr":q_raw_ptr,"q_raw_bytes":2*work.attn_stride,
                 "k_raw_ptr":k_raw_ptr,"k_raw_bytes":2*work.attn_stride,
                 "storage":chosen.storage.as_str(),
+                "gated_stride": work.gated.stride[0],
+                "pad_reason": pad_reason,
                 "owned": work.ffn_hidden.is_some() || work.ffn_gated.is_some(),
                 "device_remaining_bytes": budget.device_remaining}})
         );
