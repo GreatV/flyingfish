@@ -2086,3 +2086,52 @@ fn row_family_cache_matches_uncached_probe_and_rejects_corrupt_record() -> Resul
     let _ = std::fs::remove_dir_all(&dir);
     result
 }
+#[test]
+#[ignore = "GPU window required"]
+fn lt_plan_receipt_follows_the_attributes_not_the_opaque_words() -> Result<()> {
+    use crate::backend::gpu::calibrate::closure::Closure;
+    use crate::backend::gpu::ops::linear::LinearBiasMode::BeforeOutputRound;
+    use sys::cublasLtMatmulAlgoConfigAttributes_t as Cfg;
+    use sys::cublasLtMatmulAlgoConfigSetAttribute as set_option;
+    crate::test_support::gpu_window("GPU window required")?;
+    let device = Device::new(0)?;
+    let ops = Ops::new(&device.ctx)?;
+    let closure = Rc::new(Closure::new(false, "Lt plan receipt".into()));
+    let mut blas = Blas::new(&device, &ops, &std::env::temp_dir(), closure)?;
+    let bias = blas.stream.clone_htod(&vec![bf16::ZERO; 5376])?;
+    let bias_vector = vec1(bias.device_ptr(&blas.stream).0, 5376)?;
+    blas.prepare_fixed(1, 5376, 7168)?;
+    blas.prepare_biased(1, 5376, 5120, bias_vector, BeforeOutputRound)?;
+    let shape = LinearShape {
+        rows: 1,
+        output: 5376,
+        input: 5120,
+    };
+    let first = blas.projection_receipt(shape)?;
+    {
+        let mut plans = blas.biased_plans.borrow_mut();
+        let (_, plan) = plans.iter_mut().next().context("no biased plan")?;
+        plan.algo.as_mut().context("no algorithm")?.data[4] ^= 0xdc1c_u64 << 16;
+    }
+    let flipped = blas.projection_receipt(shape)?;
+    ensure!(
+        flipped == first,
+        "the receipt follows bits the library never writes"
+    );
+    let current = first["bias"]["custom"].as_i64().context("custom option")? as i32;
+    let set_custom = |value: i32| -> Result<()> {
+        let mut plans = blas.biased_plans.borrow_mut();
+        let (_, plan) = plans.iter_mut().next().context("no biased plan")?;
+        let algo = plan.algo.as_mut().context("no algorithm")?;
+        let ptr = (&value as *const i32).cast();
+        let opt = Cfg::CUBLASLT_ALGO_CONFIG_CUSTOM_OPTION;
+        unsafe { set_option(algo, opt, ptr, 4).result().map_err(Into::into) }
+    };
+    set_custom(if current == 73 { 74 } else { 73 })?;
+    let other = blas.projection_receipt(shape)?;
+    ensure!(other != first, "the receipt misses the custom option");
+    set_custom(current)?;
+    let restored = blas.projection_receipt(shape)?;
+    ensure!(restored == first, "the custom option is not restored");
+    Ok(())
+}

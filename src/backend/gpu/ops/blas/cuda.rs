@@ -1782,6 +1782,7 @@ impl Blas {
         self.nvfp4 = Some(nvfp4);
         Ok(())
     }
+    /// The library never writes fifth-word bits 16..31; receipts report attributes and workspace.
     #[cfg(test)]
     pub(crate) fn bound_plan_receipt(&self) -> Result<serde_json::Value> {
         let mut plans = Vec::new();
@@ -1798,8 +1799,7 @@ impl Blas {
                 "custom_option":id.custom,
                 "stages_id":id.stages,
                 "inner_shape_id":id.inner,
-                "cluster_shape_id":id.cluster,
-                "opaque_algorithm":p.algo.as_ref().context("fixed Lt algorithm missing")?.data
+                "cluster_shape_id":id.cluster
             }));
         }
         ensure!(!plans.is_empty(), "fixed Lt plans missing");
@@ -1816,7 +1816,7 @@ impl Blas {
             .find(|((s, _, _), _)| *s == shape)
             .context("missing biased projection")?;
         Ok(
-            serde_json::json!({"fixed": receipt["lt"], "bias":biased.identity()?, "raw":biased.algo.as_ref().context("missing bias algorithm")?.data, "required":biased.workspace, "limit":self.workspace_bytes()}),
+            serde_json::json!({"fixed": receipt["lt"], "bias":biased.identity()?, "required":biased.workspace, "limit":self.workspace_bytes()}),
         )
     }
 
