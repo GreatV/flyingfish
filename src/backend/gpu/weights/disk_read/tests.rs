@@ -1134,115 +1134,64 @@ fn directory_inode_renumber_keeps_worker_and_stage_cache_hits() -> Result<()> {
 }
 
 #[test]
-fn mount_identity_distinguishes_same_canonical_path_and_binds_longest_prefix() -> Result<()> {
-    use std::os::unix::fs::MetadataExt;
+fn mount_identity_uses_the_shard_mount_id_and_tracks_backing_changes() -> Result<()> {
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
     let root = std::env::temp_dir().join(format!("ff-disk-mount-identity-{}", std::process::id()));
     std::fs::remove_dir_all(&root).ok();
     let result = (|| -> Result<()> {
         let mnt = root.join("mnt");
         let sub = mnt.join("sub");
-        let space_dir = root.join("space dir/models");
         std::fs::create_dir_all(&sub)?;
-        std::fs::create_dir_all(&space_dir)?;
         let runtime = root.join("runtime");
         std::fs::create_dir_all(&runtime)?;
 
-        let canonical_mnt = std::fs::canonicalize(&mnt)?;
-        let canonical_mnt_str = canonical_mnt.to_str().context("utf8 mount path")?;
-        let canonical_sub = std::fs::canonicalize(&sub)?;
-        let canonical_sub_str = canonical_sub.to_str().context("utf8 sub path")?;
-        let canonical_space_parent = std::fs::canonicalize(root.join("space dir"))?;
-        let canonical_space_str = canonical_space_parent
-            .to_str()
-            .context("utf8 space path")?
-            .replace(' ', r"\040");
+        let file = sub.join("shard.bin");
+        std::fs::write(&file, vec![1u8; 128 * 1024])?;
+        let shard = std::fs::File::open(&file)?;
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", shard.as_raw_fd()))?;
+        let id: u64 = info
+            .lines()
+            .find_map(|line| line.strip_prefix("mnt_id:"))
+            .context("missing fd mount ID")?
+            .trim()
+            .parse()?;
+        let dev = shard.metadata()?.dev();
+        let (maj, min) = (libc::major(dev), libc::minor(dev));
+        let other = id + 1;
+        let wrong = min ^ 1;
+        let mi = root.join("mountinfo");
+        let decoy = format!("{other} 1 {maj}:{min} /decoy / rw - ext4 /dev/other rw\n");
+        let overlay = |upper: &str| {
+            format!("{id} 1 0:{wrong} / / rw - overlay overlay rw,upperdir=/{upper}\n")
+        };
+        std::fs::write(&mi, format!("{}{}", overlay("a"), decoy))?;
+        let key = directory_key_with(&file, &mi)?;
+        ensure!(
+            key.mount_identity == "/\t/\toverlay\toverlay\trw,upperdir=/a",
+            "overlay shard matched the wrong mount: {key:?}"
+        );
+        std::fs::write(&mi, &decoy)?;
+        ensure!(directory_key_with(&file, &mi).is_err());
+        std::fs::write(&mi, overlay("b"))?;
+        let changed = directory_key_with(&file, &mi)?;
+        ensure!(key.mount_identity != changed.mount_identity && key.slug != changed.slug);
 
-        let meta = std::fs::metadata(&canonical_sub)?;
-        let dev = meta.dev();
-        let (maj, min) = (u64::from(libc::major(dev)), u64::from(libc::minor(dev)));
-        let dev_str = format!("{maj}:{min}");
-
-        let mi_a = root.join("mi_a");
-        let mi_b = root.join("mi_b");
-        let mi_volatile = root.join("mi_volatile");
-        let mi_bind = root.join("mi_bind");
-        let mi_minor_a = root.join("mi_minor_a");
-        let mi_minor_b = root.join("mi_minor_b");
         std::fs::write(
-            &mi_a,
+            &mi,
             format!(
-                "29 24 {dev_str} / / rw,relatime shared:1 - overlay overlay rw,lowerdir=/lowerA,upperdir=/upperA\n"
+                "{other} 44 0:{min} / / rw shared:99 - overlay overlay rw,upperdir=/a\n\
+                 {id} 44 0:{min} /bind_space /space\\040dir rw - ext4 /dev/disk rw\n"
             ),
         )?;
-        std::fs::write(
-            &mi_b,
-            format!(
-                "29 24 {dev_str} / / rw,relatime shared:1 - overlay overlay rw,lowerdir=/lowerA,upperdir=/upperB\n"
-            ),
-        )?;
-        std::fs::write(
-            &mi_volatile,
-            format!(
-                "901 44 {dev_str} / / rw,relatime shared:99 - overlay overlay rw,lowerdir=/lowerA,upperdir=/upperA\n"
-            ),
-        )?;
-        std::fs::write(
-            &mi_bind,
-            format!(
-                "10 1 {dev_str} / / rw,relatime - ext4 /dev/nvme0n1 rw\n\
-                 11 10 {dev_str} /bind_models {canonical_mnt_str} rw,relatime - ext4 /dev/nvme0n1 rw\n\
-                 12 10 {dev_str} /bind_space {canonical_space_str} rw,relatime - ext4 /dev/nvme0n1 rw\n"
-            ),
-        )?;
-        std::fs::write(
-            &mi_minor_a,
-            "29 24 0:47 / / rw,relatime shared:1 - overlay overlay rw,lowerdir=/lowerA,upperdir=/upperA\n",
-        )?;
-        std::fs::write(
-            &mi_minor_b,
-            "88 12 0:99 / / rw,relatime shared:7 - overlay overlay rw,lowerdir=/lowerA,upperdir=/upperA\n",
-        )?;
-
-        let key_a = directory_key_with(&sub, &mi_a)?;
-        let key_b = directory_key_with(&sub, &mi_b)?;
-        let key_volatile = directory_key_with(&sub, &mi_volatile)?;
+        ensure!(mount_identity_with(other, &mi)? == key.mount_identity);
         ensure!(
-            key_a.canonical_dir == key_b.canonical_dir
-                && key_a.mount_identity != key_b.mount_identity
-                && key_a.slug != key_b.slug,
-            "different overlay upperdir must produce distinct mount identity and slug: {key_a:?} vs {key_b:?}"
-        );
-        ensure!(
-            key_a == key_volatile,
-            "volatile mount_id/parent_id/shared tag must not perturb directory key: {key_a:?} vs {key_volatile:?}"
-        );
-        ensure!(
-            mount_identity_for_dev_with(
-                canonical_sub_str.as_bytes(),
-                libc::makedev(0, 47),
-                &mi_minor_a
-            )? == mount_identity_for_dev_with(
-                canonical_sub_str.as_bytes(),
-                libc::makedev(0, 99),
-                &mi_minor_b
-            )?,
-            "overlay minor device renumbering perturbed mount identity"
-        );
-
-        let key_bind = directory_key_with(&sub, &mi_bind)?;
-        ensure!(
-            key_bind.mount_identity.starts_with("/bind_models\t"),
-            "longest mount_point prefix did not win: {key_bind:?}"
-        );
-        let key_space = directory_key_with(&space_dir, &mi_bind)?;
-        ensure!(
-            key_space.mount_identity.starts_with("/bind_space\t"),
-            "octal-escaped space mount_point failed to match: {key_space:?}"
+            directory_key_with(&file, &mi)?
+                .mount_identity
+                .starts_with("/bind_space\t")
         );
 
         // A mismatched probe key at the expected record path is an error.
         let kib = 1usize << 10;
-        std::fs::write(sub.join("shard.bin"), vec![1u8; 128 * kib])?;
         let manifest = TensorManifest {
             entries: [(
                 "t0".to_owned(),
@@ -1301,7 +1250,7 @@ fn mount_identity_distinguishes_same_canonical_path_and_binds_longest_prefix() -
 #[test]
 fn non_utf8_directory_caches_workers_and_stage_losslessly() -> Result<()> {
     use std::ffi::OsStr;
-    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    use std::os::unix::ffi::OsStrExt;
 
     let root = std::env::temp_dir().join(format!("ff-disk-non-utf8-{}", std::process::id()));
     std::fs::remove_dir_all(&root).ok();
@@ -1382,8 +1331,7 @@ fn non_utf8_directory_caches_workers_and_stage_losslessly() -> Result<()> {
         );
 
         let canonical_parent = std::fs::canonicalize(&parent)?;
-        let dev = std::fs::metadata(&dir)?.dev();
-        let (maj, min) = (u64::from(libc::major(dev)), u64::from(libc::minor(dev)));
+        let id = mount_id(&dir)?;
         let mut mount_point_escaped = Vec::new();
         for &b in canonical_parent.as_os_str().as_bytes() {
             if b >= 0x80 || b == b' ' {
@@ -1392,7 +1340,7 @@ fn non_utf8_directory_caches_workers_and_stage_losslessly() -> Result<()> {
                 mount_point_escaped.push(b);
             }
         }
-        let mut mi_bytes = format!("10 1 {maj}:{min} / ").into_bytes();
+        let mut mi_bytes = format!("{id} 1 0:45 / ").into_bytes();
         mi_bytes.extend_from_slice(&mount_point_escaped);
         mi_bytes.extend_from_slice(b" rw,relatime - ext4 /dev/nvme0n1 rw\n");
         let mi_non_utf8 = root.join("mi_non_utf8");
