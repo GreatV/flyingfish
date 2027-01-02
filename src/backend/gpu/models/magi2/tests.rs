@@ -554,14 +554,15 @@ fn forward_bytes_and_streamed_reservation_match_official_spec() -> Result<()> {
 fn expert_sub_rows_scales_with_device_l2_and_sms() {
     use crate::backend::setup::DeviceArchitecture::{Cuda, Hip};
 
-    for sm in [80, 86, 89, 90] {
+    for sm in [80, 86, 89, 90, 120] {
         assert!(split_experts_arch(&Cuda(sm)));
     }
-    for sm in [75, 120, 121] {
+    for sm in [75, 121] {
         assert!(!split_experts_arch(&Cuda(sm)));
     }
     assert!(!split_experts_arch(&Hip("gfx1151".into())));
     assert_eq!(expert_sub_rows(50 << 20, 132, 2048), 8448);
+    assert_eq!(expert_sub_rows(128 << 20, 188, 2048).min(230_912), 16384);
     assert_eq!(expert_sub_rows(72 << 20, 128, 2048).min(230_912), 8192);
     assert_eq!(expert_sub_rows(4 << 20, 48, 2048).min(230_912), 3072);
     assert_eq!(expert_sub_rows(40 << 20, 108, 2048).min(230_912), 6912);
