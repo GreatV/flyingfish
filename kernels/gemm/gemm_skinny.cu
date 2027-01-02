@@ -1054,6 +1054,48 @@ __device__ __forceinline__ void gemm_row_tile(
         __syncthreads();
     }
 #if defined(__HIP__)
+#if defined(__gfx1151__)
+    if (Rounded && (out_features & 7) == 0 && (reinterpret_cast<uintptr_t>(Y) & 15) == 0) {
+        // Each retired operand tile holds 32 rows of scaled BF16 updates.
+        constexpr int pitch_y = 72;
+        static_assert(32 * pitch_y <= 64 * STRIDE);
+        auto* tile = wn == 0 ? ws : xs;
+#pragma unroll
+        for (int im = 0; im < 2; ++im) {
+#pragma unroll
+            for (int in_t = 0; in_t < 2; ++in_t) {
+                const int row = in_t * 16 + lane % 16;
+#pragma unroll
+                for (int g = 0; g < 8; ++g) {
+                    const int col = wm * 32 + im * 16 + 2 * g + lane / 16;
+                    const bf16 projected = __float2bfloat16(acc[im][in_t][g]);
+                    const bf16 scaled = __float2bfloat16(__bfloat162float(projected) * alpha);
+                    __builtin_memcpy(tile + row * pitch_y + col, &scaled, sizeof(scaled));
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int row = i * 16 + tid / 8;
+            const int col = (tid % 8) * 8;
+            if (row_base + row >= rows || out_base + col >= out_features) continue;
+            const auto* src = (row < 32 ? ws : xs) + (row % 32) * pitch_y + col;
+            auto* dst = reinterpret_cast<uint4*>(Y + (size_t)(row_base + row) * out_features + out_base + col);
+            uint4 values = *dst;
+            bf16 base[8], update[8];
+            __builtin_memcpy(base, &values, 16);
+            __builtin_memcpy(update, src, 16);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                base[j] = __float2bfloat16(__bfloat162float(base[j]) + __bfloat162float(update[j]));
+            }
+            __builtin_memcpy(&values, base, 16);
+            *dst = values;
+        }
+        return;
+    }
+#endif
 #pragma unroll
     for (int im = 0; im < 2; ++im) {
 #pragma unroll
