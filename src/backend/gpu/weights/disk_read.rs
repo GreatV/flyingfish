@@ -7,8 +7,8 @@ mod stage;
 #[cfg(test)]
 use self::calibrate::{
     DISK_READ_ROUNDS, DISK_READ_SCHEMA, DiskReadWorkers, Probe, ReaderCalibrations, directory_key,
-    directory_key_with, mount_identity_for_dev_with, pick_disk_workers, probe_rounds, read_samples,
-    ring_buffer, round_order,
+    directory_key_with, mount_id, mount_identity_with, pick_disk_workers, probe_rounds,
+    read_samples, ring_buffer, round_order,
 };
 pub(in crate::backend::gpu) use self::calibrate::{ReadKind, ReaderCalibration};
 pub(crate) use self::stage::{STAGE_READ_LIMIT, stage_read};

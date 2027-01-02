@@ -1,4 +1,4 @@
-use super::{MountInfoEntry, parse_mountinfo_line, split_ascii_ws};
+use super::{parse_mountinfo_line, split_ascii_ws};
 use crate::experts::disk::{AlignedBytes, SpanReader};
 use crate::format::checkpoint::TensorManifest;
 use crate::generate::prefill::READER_COUNTS;
@@ -127,75 +127,40 @@ fn format_mount_field(bytes: &[u8]) -> String {
     out
 }
 
-fn unescape_mountinfo(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\'
-            && i + 3 < bytes.len()
-            && bytes[i + 1..i + 4]
-                .iter()
-                .all(|b| (b'0'..=b'7').contains(b))
-        {
-            let code =
-                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
-            out.push(code);
-            i += 4;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
+pub(super) fn mount_id(path: &Path) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let mut stat: libc::statx = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            name.as_ptr(),
+            0,
+            libc::STATX_MNT_ID,
+            &mut stat,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("statx STATX_MNT_ID {}", path.display()));
     }
-    out
+    ensure!(
+        stat.stx_mask & libc::STATX_MNT_ID != 0,
+        "kernel did not return STATX_MNT_ID for {}",
+        path.display()
+    );
+    Ok(stat.stx_mnt_id)
 }
 
-fn mount_point_matches(mount_point: &[u8], canonical_dir: &[u8]) -> bool {
-    if mount_point == b"/" {
-        return canonical_dir.starts_with(b"/");
-    }
-    canonical_dir == mount_point
-        || canonical_dir
-            .strip_prefix(mount_point)
-            .is_some_and(|rest| rest.starts_with(b"/"))
-}
-
-pub(super) fn mount_identity_for_dev_with(
-    canonical_dir: &[u8],
-    dev: u64,
-    mountinfo_path: &Path,
-) -> Result<String> {
-    let (maj, min) = (u64::from(libc::major(dev)), u64::from(libc::minor(dev)));
-    let target = format!("{maj}:{min}");
+pub(super) fn mount_identity_with(id: u64, mountinfo_path: &Path) -> Result<String> {
+    let target = id.to_string();
     let mountinfo = std::fs::read(mountinfo_path)
         .with_context(|| format!("read {}", mountinfo_path.display()))?;
-    let mut best: Option<(usize, MountInfoEntry<'_>)> = None;
-    for line in mountinfo.split(|&b| b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.is_empty() {
-            continue;
-        }
-        if split_ascii_ws(line).nth(2) != Some(target.as_bytes()) {
-            continue;
-        }
-        let entry = parse_mountinfo_line(line)?;
-        let unescaped = unescape_mountinfo(entry.mount_point);
-        if mount_point_matches(&unescaped, canonical_dir) {
-            let depth = unescaped.len();
-            if best
-                .as_ref()
-                .is_none_or(|(best_depth, _)| depth >= *best_depth)
-            {
-                best = Some((depth, entry));
-            }
-        }
-    }
-    let (_, entry) = best.with_context(|| {
-        format!(
-            "mountinfo {} lacks mount for {target} containing {}",
-            mountinfo_path.display(),
-            String::from_utf8_lossy(canonical_dir)
-        )
-    })?;
+    let line = mountinfo
+        .split(|&b| b == b'\n')
+        .find(|line| split_ascii_ws(line).next() == Some(target.as_bytes()))
+        .with_context(|| format!("{} lacks mount ID {id}", mountinfo_path.display()))?;
+    let entry = parse_mountinfo_line(line)?;
     Ok(format!(
         "{}\t{}\t{}\t{}\t{}",
         format_mount_field(entry.mount_root),
@@ -207,15 +172,13 @@ pub(super) fn mount_identity_for_dev_with(
 }
 
 pub(super) fn directory_key_with(dir: &Path, mountinfo_path: &Path) -> Result<DirectoryKey> {
-    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    use std::os::unix::ffi::OsStrExt;
     let canonical =
         std::fs::canonicalize(dir).with_context(|| format!("canonicalize {}", dir.display()))?;
-    let metadata =
-        std::fs::metadata(&canonical).with_context(|| format!("stat {}", canonical.display()))?;
     let canonical_bytes = canonical.as_os_str().as_bytes();
     let canonical_dir = encode_hex(canonical_bytes);
-    let mount_identity =
-        mount_identity_for_dev_with(canonical_bytes, metadata.dev(), mountinfo_path)?;
+    let mount_identity = mount_identity_with(mount_id(&canonical)?, mountinfo_path)
+        .with_context(|| format!("mount for {}", canonical.display()))?;
     let mut encoded = Vec::with_capacity(16 + canonical_bytes.len() + mount_identity.len());
     encoded.extend_from_slice(&(canonical_bytes.len() as u64).to_le_bytes());
     encoded.extend_from_slice(canonical_bytes);
